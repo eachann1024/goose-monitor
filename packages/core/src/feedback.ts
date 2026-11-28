@@ -3,6 +3,20 @@ import { celebrate } from "./celebrate";
 import { icon } from "./icons";
 
 export const feedbackBase = "https://feedback-api.cooool.top";
+// Public client identifier, not a secret. Server allowlists it in MONITOR_CLIENT_TOKENS
+// so casual POSTs cannot claim project=monitor.
+export const feedbackClientId = "gm1_152bcc03f22ed44da3a953655a8a5d9e";
+
+function feedbackAppInfo(): { version: string; os: string; arch: string; lang: string } {
+  const utools = (window as any).utools as Record<string, (() => unknown) | undefined> | undefined;
+  const call = (name: string) => {
+    try { return utools?.[name]?.(); } catch { return undefined; }
+  };
+  const os = call("isMacOS") ? "macos" : call("isWindows") ? "windows" : call("isLinux") ? "linux" : "";
+  const arch = String((window as any).gooseMonitor?.getArch?.() || "");
+  const lang = typeof navigator !== "undefined" ? String(navigator.language || "") : "";
+  return { version: __APP_VERSION__, os, arch, lang };
+}
 const imageLimit = 20 * 1024 * 1024;
 const videoLimit = 95 * 1024 * 1024;
 
@@ -80,6 +94,7 @@ export async function feedbackFetch(
   try {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${feedbackToken()}`);
+    headers.set("X-Feedback-Client", feedbackClientId);
     const response = await fetch(`${feedbackBase}${path}`, {
       ...init,
       headers,
@@ -812,6 +827,11 @@ export function buildFeedbackPage(onBack: () => void, onSuccess: () => void): Fe
     body.set("message", msg);
     body.set("contact", contactInput.value.trim());
     body.set("leave_blank", "");
+    const app = feedbackAppInfo();
+    if (app.version) body.set("version", app.version);
+    if (app.os) body.set("os", app.os);
+    if (app.arch) body.set("arch", app.arch);
+    if (app.lang) body.set("lang", app.lang);
     const username = (window as any).utools?.getUser?.()?.nickname;
     if (username) body.set("username", username);
     selectedImages.forEach((file) => body.append("images", file));
