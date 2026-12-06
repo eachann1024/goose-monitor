@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { killProcess, listProcesses, systemStats } from "./mcp/process-service.mjs";
+
+const packageVersion = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, "../package.json"), "utf8"),
+).version;
 
 const categorySchema = z.enum(["gui", "all", "cpu", "mem", "bg"]);
 
@@ -12,7 +18,7 @@ function jsonResult(data) {
 }
 
 export function createMcpServer() {
-  const server = new McpServer({ name: "goose-monitor", version: "0.1.0" });
+  const server = new McpServer({ name: "goose-monitor", version: packageVersion });
 
   server.registerTool("goose_monitor_system_stats", {
   title: "读取系统资源概况",
