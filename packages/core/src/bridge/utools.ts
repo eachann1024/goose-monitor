@@ -1,25 +1,8 @@
 /* uTools bridge：调 preload.js 暴露的 window.gooseMonitor.*（Node child_process 实现）。
    合并在 preload 侧完成。偏好用 utools.dbStorage 持久化。 */
 import type {
-  PlatformBridge, AppRow, CategoryId, KillResult, Capability, GuiSnapshot, NetworkSnapshot, RuntimePlatform,
+  PlatformBridge, AppRow, CategoryId, KillResult, Capability, GuiSnapshot, NetworkSnapshot,
 } from "../types";
-
-declare global {
-  interface Window {
-    gooseMonitor?: {
-      listProcesses(category: string): Promise<AppRow[]>;
-      killProcess(id: string, snapshotToken: string, pids: number[]): Promise<KillResult>;
-      getRuntimePlatform(): RuntimePlatform;
-      getOsVersion?: () => string;
-      getArch?: () => string;
-      getGuiCapability(): Promise<Capability>;
-      getGuiSnapshot(): Promise<GuiSnapshot>;
-      getNetworkCapability(): Promise<Capability>;
-      getNetworkSnapshot(): Promise<NetworkSnapshot>;
-    };
-    utools?: { isDarkColors?: () => boolean; dbStorage?: { getItem(k: string): unknown; setItem(k: string, v: string): void; removeItem?(k: string): void } };
-  }
-}
 
 export class UtoolsBridge implements PlatformBridge {
   readonly name = "utools" as const;
