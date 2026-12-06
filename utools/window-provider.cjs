@@ -77,9 +77,7 @@ async function getVisibleWindowPids(platform = process.platform, execFileImpl = 
     });
     return parsePidJson(stdout);
   }
-  const error = new Error("visible windows unsupported on this platform");
-  error.code = "UNSUPPORTED";
-  throw error;
+  throw Object.assign(new Error("visible windows unsupported on this platform"), { code: "UNSUPPORTED" });
 }
 
 module.exports = { MAC_JXA, WINDOWS_SCRIPT, parsePidJson, getVisibleWindowPids };

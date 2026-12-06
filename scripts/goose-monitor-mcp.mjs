@@ -8,7 +8,7 @@ import { killProcess, listProcesses, systemStats } from "./mcp/process-service.m
 const categorySchema = z.enum(["gui", "all", "cpu", "mem", "bg"]);
 
 function jsonResult(data) {
-  return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data };
+  return { content: [{ type: /** @type {const} */ ("text"), text: JSON.stringify(data, null, 2) }], structuredContent: data };
 }
 
 export function createMcpServer() {
