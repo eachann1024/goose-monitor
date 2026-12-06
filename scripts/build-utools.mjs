@@ -4,6 +4,7 @@
 import { cpSync, mkdirSync, rmSync, existsSync, copyFileSync, writeFileSync, readdirSync, unlinkSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, resolve } from "node:path";
+import { checkVersions } from "./check-versions.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -11,6 +12,12 @@ const dist = resolve(root, "dist");
 const out = resolve(root, "utools-dist");
 const utoolsDir = resolve(root, "utools");
 const packageJson = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
+
+try {
+  checkVersions();
+} catch {
+  process.exit(1);
+}
 
 // GOOSE_DEBUG=1：保留 .map，方便在 uTools 开发者工具里调试未压缩源码。
 // 正式发布（未设置）：剥离 .map，保持离线包整洁、不外泄源码映射。
