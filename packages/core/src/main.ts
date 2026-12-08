@@ -71,8 +71,6 @@ import {
   type UiTheme,
 } from "./theme";
 import {
-  bucket,
-  durationBucket,
   flush,
   initTelemetry,
   needsTelemetryConsent,
@@ -81,22 +79,12 @@ import {
   track,
 } from "./telemetry";
 
-const SLOW_SAMPLE_MS = 500;
-const MAX_SLOW_SAMPLES_PER_SESSION = 3;
-const SEARCH_TRACK_DEBOUNCE_MS = 400;
-
 type TelemetryView = "process" | "window" | "network";
-type PermissionDeniedKind = "kill" | "window" | "network" | "process";
 
 function viewKind(cat: CategoryId): TelemetryView {
   if (cat === "gui") return "window";
   if (cat === "net") return "network";
   return "process";
-}
-
-function isPermissionDenied(error: unknown): boolean {
-  const msg = error instanceof Error ? `${error.name} ${error.message}` : String(error || "");
-  return /eperm|eacces|permission|denied|not permitted|not authorized|unauthorized|privilege|tcc|拒绝访问|权限/i.test(msg);
 }
 
 type SortKey = ProcessSortKey;
@@ -202,14 +190,6 @@ class ProcKillApp {
     acceptBtn: HTMLButtonElement;
   };
   private static readonly NETWORK_CADENCE_MS = 5000;
-  private sessionStartedAt = Date.now();
-  private sessionActive = true;
-  private coldOpenTracked = false;
-  private reportedProcessCount = false;
-  private slowSampleCount = 0;
-  private searchTrackTimer: number | null = null;
-  private pendingSearchTrack = false;
-  private lastTrackedSearch: string | null = null;
 
   // ---- 持久骨架节点引用（mount 后填充，永不为 null）----
   private win!: HTMLElement;
@@ -291,11 +271,6 @@ class ProcKillApp {
     try {
       (window as { utools?: { dbStorage?: { removeItem?(k: string): void } } }).utools?.dbStorage?.removeItem?.("goose:telemetry:v1");
     } catch { /* ignore */ }
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") this.endSession();
-      else if (document.visibilityState === "visible") this.startSessionIfNeeded();
-    });
-    window.addEventListener("pagehide", () => this.endSession());
     initTelemetry({
       project: "monitor",
       version: __APP_VERSION__,
@@ -306,46 +281,8 @@ class ProcKillApp {
     });
   }
 
-  private trackOpen(entry: "prockill" | "prockill-search"): void {
-    const props: { entry: "prockill" | "prockill-search"; cold_ms?: number } = { entry };
-    if (!this.coldOpenTracked) {
-      this.coldOpenTracked = true;
-      props.cold_ms = Math.round(performance.now());
-    }
-    track("app.open", props);
-  }
-
-  private startSessionIfNeeded(): void {
-    if (this.sessionActive) return;
-    this.sessionStartedAt = Date.now();
-    this.sessionActive = true;
-    this.slowSampleCount = 0;
-  }
-
-  private endSession(flushNow = false): void {
-    this.flushSearchTrack();
-    if (!this.sessionActive) return;
-    this.sessionActive = false;
-    track("app.session", { dur: durationBucket(Date.now() - this.sessionStartedAt) });
-    if (flushNow) void flush(true);
-  }
-
-  private flushSearchTrack(): void {
-    if (this.searchTrackTimer !== null) {
-      clearTimeout(this.searchTrackTimer);
-      this.searchTrackTimer = null;
-    }
-    if (!this.pendingSearchTrack) return;
-    const trimmed = this.s.query.trim();
-    if (!trimmed) {
-      this.pendingSearchTrack = false;
-      return;
-    }
-    if (this.s.loading && this.s.list.length === 0) return;
-    this.pendingSearchTrack = false;
-    if (trimmed === this.lastTrackedSearch) return;
-    this.lastTrackedSearch = trimmed;
-    track("search", { hit: this.visible.length > 0 });
+  private trackOpen(): void {
+    track("app.open");
   }
 
   private refreshResolvedTheme(): void {
@@ -521,15 +458,6 @@ class ProcKillApp {
       }
       // 期间又发起了新请求 / 分类已切走 → 丢弃这份过期结果，避免串台。
       if (seq !== this.loadSeq || cat !== this.s.cat) return;
-      const sampleMs = Math.round(performance.now() - sampleStart);
-      if (sampleMs > SLOW_SAMPLE_MS && this.slowSampleCount < MAX_SLOW_SAMPLES_PER_SESSION) {
-        this.slowSampleCount += 1;
-        track("sample.slow", { sample_ms: sampleMs });
-      }
-      if (!this.reportedProcessCount) {
-        this.reportedProcessCount = true;
-        track("process.count", { range: bucket(list.length) });
-      }
       this.rememberSelectionIndex();
       if (networkApps) this.s.networkUsage = new Map(networkApps.map((item) => [processSelectionKey(item.app), item]));
       this.s.list = this.maskKilled(list);
@@ -537,14 +465,9 @@ class ProcKillApp {
       this.s.loading = false;
       this.s.loadError = null;
       this.update();
-      this.flushSearchTrack();
     } catch (e) {
       if (seq !== this.loadSeq || cat !== this.s.cat) return;
       console.error("[ProcKill] load failed", e);
-      if (isPermissionDenied(e)) {
-        const kind: PermissionDeniedKind = cat === "gui" ? "window" : cat === "net" ? "network" : "process";
-        track("permission.denied", { kind });
-      }
       this.s.loading = false;
       const message = cat === "net" ? "网络采样失败，已保留上次结果" :
         cat === "gui" ? "可见窗口刷新失败，已保留上次结果" :
@@ -562,13 +485,11 @@ class ProcKillApp {
   // ---------- 进程动作 ----------
   private async doKill(app: AppRow): Promise<void> {
     if (this.killingId) return;
-    this.flushSearchTrack();
     this.rememberSelectionIndex();
     this.killingId = app.id;
     this.update();
     try {
       const res = await this.bridge.killProcess(app);
-      track("process.kill", { ok: res.ok, force: true });
       if (res.ok) {
         // ① 让所有在途 load/polling 响应失效（它们仍含被 kill 的进程，回来会整包写回使其复活）
         ++this.loadSeq;
@@ -579,13 +500,10 @@ class ProcKillApp {
         this.invalidateVisible();
         if (this.s.selectedKey === processSelectionKey(app)) this.setSelectedKey(null);
       } else {
-        if (isPermissionDenied(res.error)) track("permission.denied", { kind: "kill" });
         this.toast(`结束失败：${res.error || "权限不足或进程已退出"}`);
       }
     } catch (error) {
       console.error("[ProcKill] kill failed", error);
-      track("process.kill", { ok: false, force: true });
-      if (isPermissionDenied(error)) track("permission.denied", { kind: "kill" });
       this.toast("结束失败：无法连接进程服务，请刷新后重试");
     } finally {
       this.killingId = null;
@@ -686,24 +604,11 @@ class ProcKillApp {
     this.s.query = restoreQuery(query);
     this.invalidateVisible();
     this.bridge.setPref(QUERY_PREF_KEY, this.s.query);
-    if (this.searchTrackTimer !== null) {
-      clearTimeout(this.searchTrackTimer);
-      this.searchTrackTimer = null;
-    }
-    const trimmed = this.s.query.trim();
-    if (!trimmed) {
-      this.pendingSearchTrack = false;
-      this.lastTrackedSearch = null;
-      return;
-    }
-    this.pendingSearchTrack = true;
-    this.searchTrackTimer = window.setTimeout(() => this.flushSearchTrack(), SEARCH_TRACK_DEBOUNCE_MS);
   }
 
   private setCat(cat: CategoryId): void {
     if (cat === this.s.cat || !this.categories.some((category) => category.id === cat)) return;
     this.s.cat = cat;
-    track("view.switch", { to: viewKind(cat) });
     this.applySortForCategory(cat);
     this.bridge.setPref(CATEGORY_PREF_KEY, cat);
     this.refreshGridLayout();
@@ -794,6 +699,14 @@ class ProcKillApp {
         if (key === "Escape") {
           e.preventDefault();
           this.consentModal.declineBtn.click();
+        } else if (key === "Enter") {
+          if (document.activeElement === this.consentModal.declineBtn) {
+            e.preventDefault();
+            this.consentModal.declineBtn.click();
+          } else if (document.activeElement?.tagName !== "A") {
+            e.preventDefault();
+            this.consentModal.acceptBtn.click();
+          }
         }
         return;
       }
@@ -830,7 +743,6 @@ class ProcKillApp {
       if (target === this.searchInput) {
         if (key === "Enter") {
           e.preventDefault();
-          this.flushSearchTrack();
           this.update();
           return;
         }
@@ -904,17 +816,16 @@ class ProcKillApp {
   private installUtoolsHooks(): void {
     const w = window as any;
     // 进入插件：先按 uTools 当前主题校准（auto 模式），再带词进入。
-    w.__prockillEnter = (keyword: string, entryCode?: string) => {
-      this.startSessionIfNeeded();
+    w.__prockillEnter = (keyword: string) => {
       this.syncAutoTheme();
       this.blurPluginChrome();
-      this.trackOpen(entryCode === "prockill-search" ? "prockill-search" : "prockill");
+      this.trackOpen();
       this.setSearch(typeof keyword === "string" ? keyword : "", true);
       this.requestRefresh();
     };
     w.__prockillOut = () => {
       this.stopPolling();
-      this.endSession(true);
+      void flush(true);
     };
     // uTools 顶部子输入框实时驱动过滤（text 可能为空 → 清空过滤）。
     w.__prockillSubInput = (text: string) => {
@@ -926,9 +837,11 @@ class ProcKillApp {
     // 宿主捕获回车 / 子输入框回车：结束当前选中，否则第一条可见行。
     w.__prockillTryKill = () => {
       if (this.s.page !== "list") return;
+      if ((this.killModal && !this.killModal.backdrop.hidden) || (this.consentModal && !this.consentModal.backdrop.hidden)) return;
       this.tryKill(resolveKillTarget(this.selApp, this.visible));
     };
     w.__prockillMoveSel = (delta: number) => {
+      if ((this.killModal && !this.killModal.backdrop.hidden) || (this.consentModal && !this.consentModal.backdrop.hidden)) return;
       this.moveSel(delta < 0 ? -1 : 1);
     };
     // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中。
@@ -938,7 +851,6 @@ class ProcKillApp {
       if ((this.killModal && !this.killModal.backdrop.hidden) || (this.consentModal && !this.consentModal.backdrop.hidden)) return;
       const normalized = normalizeListKey(key);
       if (normalized === "Enter") {
-        this.flushSearchTrack();
         this.update();
       } else if (normalized === "ArrowUp") this.moveSel(-1);
       else if (normalized === "ArrowDown") this.moveSel(1);
@@ -988,7 +900,7 @@ class ProcKillApp {
 
     if (needsTelemetryConsent()) {
       this.consentModal.backdrop.hidden = false;
-      window.setTimeout(() => this.consentModal.declineBtn.focus(), 0);
+      window.setTimeout(() => this.consentModal.acceptBtn.focus(), 0);
     }
   }
 
@@ -1048,46 +960,50 @@ class ProcKillApp {
     acceptBtn: HTMLButtonElement;
   } {
     const titleId = "pk-telemetry-consent-title";
+    const closeWith = (enabled: boolean) => {
+      setTelemetryEnabled(enabled);
+      backdrop.hidden = true;
+    };
     const declineBtn = h("button", {
       className: "pk-button",
       attrs: { type: "button" },
-      text: "不开启",
-      on: {
-        click: () => {
-          setTelemetryEnabled(false);
-          backdrop.hidden = true;
-        },
+      style: {
+        background: "transparent",
+        borderColor: "transparent",
+        color: "var(--fg-2)",
       },
+      text: "不用了",
+      on: { click: () => closeWith(false) },
     }) as HTMLButtonElement;
     const acceptBtn = h("button", {
       className: "pk-button pk-button--primary",
       attrs: { type: "button" },
-      text: "同意并开启",
-      on: {
-        click: () => {
-          setTelemetryEnabled(true);
-          backdrop.hidden = true;
-        },
-      },
+      text: "好的",
+      on: { click: () => closeWith(true) },
     }) as HTMLButtonElement;
     const body = h("div", {
-      style: { display: "flex", flexDirection: "column", gap: "8px", fontSize: "12.5px", lineHeight: "1.6", color: "var(--fg-2)" },
+      style: {
+        flex: "1 1 auto",
+        minHeight: "0",
+        overflowY: "auto",
+        padding: "14px 16px",
+        display: "flex",
+        flexDirection: "column",
+        gap: "8px",
+      },
       children: [
-        h("div", { text: `是否允许发送匿名使用统计到 ${TELEMETRY_DISCLOSURE.host}？默认关闭，同意前不会发送任何请求。` }),
-        h("div", { text: `用途：${TELEMETRY_DISCLOSURE.purpose}。` }),
-        h("ul", {
-          style: { margin: "0", paddingLeft: "18px", display: "flex", flexDirection: "column", gap: "3px" },
-          children: TELEMETRY_DISCLOSURE.fields.map((item) => h("li", { text: item })),
-        }),
-        h("div", { text: `不会发送：${TELEMETRY_DISCLOSURE.never}。` }),
-        h("div", { text: `随时关闭：${TELEMETRY_DISCLOSURE.where}。` }),
         h("div", {
+          style: { fontSize: "13px", lineHeight: "1.55", color: "var(--fg-1)" },
+          text: TELEMETRY_DISCLOSURE.summary,
+        }),
+        h("div", {
+          style: { fontSize: "12px", lineHeight: "1.55", color: "var(--fg-3)" },
           children: [
-            document.createTextNode("隐私政策："),
+            document.createTextNode(`会发送到 ${TELEMETRY_DISCLOSURE.host}，可在 设置 → 隐私与统计 随时关闭。`),
             h("a", {
               attrs: { href: PRIVACY_POLICY_URL, target: "_blank", rel: "noopener noreferrer" },
-              style: { color: "var(--accent)", textDecoration: "underline" },
-              text: PRIVACY_POLICY_URL,
+              style: { color: "var(--accent)", textDecoration: "underline", marginLeft: "4px" },
+              text: "了解详情",
               on: {
                 click: (e: MouseEvent) => {
                   const openExternal = (window as { utools?: { shellOpenExternal?: (url: string) => void } }).utools?.shellOpenExternal;
@@ -1105,16 +1021,24 @@ class ProcKillApp {
     const card = h("div", {
       className: "pk-modal-card",
       attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
-      style: { maxWidth: "460px", gap: "12px" },
+      style: { maxWidth: "400px" },
       on: { click: (e: MouseEvent) => e.stopPropagation() },
       children: [
         h("div", {
           className: "pk-modal-head",
-          children: [h("h2", { className: "pk-modal-title", attrs: { id: titleId }, text: "匿名使用统计说明" })],
+          style: { flexShrink: "0" },
+          children: [h("h2", { className: "pk-modal-title", attrs: { id: titleId }, text: "帮我们改进鹅的监控" })],
         }),
         body,
         h("div", {
-          style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" },
+          style: {
+            flexShrink: "0",
+            display: "flex",
+            justifyContent: "flex-end",
+            alignItems: "center",
+            gap: "8px",
+            padding: "0 16px 14px",
+          },
           children: [declineBtn, acceptBtn],
         }),
       ],
@@ -1122,6 +1046,7 @@ class ProcKillApp {
     const backdrop = h("div", {
       className: "pk-modal-backdrop",
       attrs: { hidden: "" },
+      on: { click: () => closeWith(false) },
       children: [card],
     });
     return { backdrop, declineBtn, acceptBtn };
@@ -1752,18 +1677,12 @@ class ProcKillApp {
 
   async start(): Promise<void> {
     if (this.bridge.name !== "utools" || typeof (window as { utools?: { onPluginEnter?: unknown } }).utools?.onPluginEnter !== "function") {
-      this.trackOpen("prockill");
+      this.trackOpen();
     }
     const [gui, network] = await Promise.all([
       this.bridge.getGuiCapability(),
       this.bridge.getNetworkCapability(),
     ]);
-    if (gui.status === "unavailable" && isPermissionDenied(gui.error)) {
-      track("permission.denied", { kind: "window" });
-    }
-    if (network.status === "unavailable" && isPermissionDenied(network.error)) {
-      track("permission.denied", { kind: "network" });
-    }
     this.categories = visibleCategories(gui.status === "supported", network.status === "supported");
     this.s.cat = restoreCategory(this.savedCategory, this.categories);
     if (this.s.cat !== this.savedCategory) this.bridge.setPref(CATEGORY_PREF_KEY, "all");

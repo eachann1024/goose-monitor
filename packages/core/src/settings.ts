@@ -153,39 +153,58 @@ export function buildSettingsPage(
   );
   const telemetry = settingRow(
     "发送匿名使用统计",
-    `默认关闭。开启后将匿名统计发往 ${TELEMETRY_DISCLOSURE.host}，用于${TELEMETRY_DISCLOSURE.purpose}。${TELEMETRY_DISCLOSURE.never}。`,
+    TELEMETRY_DISCLOSURE.summary,
     isTelemetryEnabled(),
     () => setTelemetryEnabled(telemetry.sw.getAttribute("aria-checked") !== "true"),
   );
-  const telemetryDisclosure = h("div", {
+  const telemetryDisclosure = h("details", {
     className: "pk-setting-detail",
     style: {
       padding: "0 14px 12px",
-      display: "flex",
-      flexDirection: "column",
-      gap: "4px",
-      lineHeight: "1.5",
+      lineHeight: "1.55",
     },
     children: [
-      h("div", { text: `上报域名：${TELEMETRY_DISCLOSURE.host}` }),
-      h("div", { text: `上报内容：${TELEMETRY_DISCLOSURE.fields.join("；")}` }),
-      h("div", { text: `不会上报：${TELEMETRY_DISCLOSURE.never}` }),
+      h("summary", {
+        style: {
+          cursor: "pointer",
+          color: "var(--fg-2)",
+          userSelect: "none",
+          outline: "none",
+        },
+        text: "发送的内容",
+      }),
       h("div", {
+        style: {
+          marginTop: "8px",
+          display: "flex",
+          flexDirection: "column",
+          gap: "4px",
+        },
         children: [
-          document.createTextNode("隐私政策："),
-          h("a", {
-            attrs: { href: PRIVACY_POLICY_URL, target: "_blank", rel: "noopener noreferrer" },
-            style: { color: "var(--accent)", textDecoration: "underline" },
-            text: PRIVACY_POLICY_URL,
-            on: {
-              click: (e: MouseEvent) => {
-                const openExternal = (window as { utools?: { shellOpenExternal?: (url: string) => void } }).utools?.shellOpenExternal;
-                if (typeof openExternal === "function") {
-                  e.preventDefault();
-                  openExternal(PRIVACY_POLICY_URL);
-                }
-              },
-            },
+          h("div", { text: `上报域名：${TELEMETRY_DISCLOSURE.host}` }),
+          h("ul", {
+            style: { margin: "2px 0", paddingLeft: "18px", display: "flex", flexDirection: "column", gap: "2px" },
+            children: TELEMETRY_DISCLOSURE.fields.map((item) => h("li", { text: item })),
+          }),
+          h("div", { text: `不会上报：${TELEMETRY_DISCLOSURE.never}` }),
+          h("div", {
+            children: [
+              document.createTextNode("隐私政策："),
+              h("a", {
+                attrs: { href: PRIVACY_POLICY_URL, target: "_blank", rel: "noopener noreferrer" },
+                style: { color: "var(--accent)", textDecoration: "underline" },
+                text: PRIVACY_POLICY_URL,
+                on: {
+                  click: (e: MouseEvent) => {
+                    const openExternal = (window as { utools?: { shellOpenExternal?: (url: string) => void } }).utools?.shellOpenExternal;
+                    if (typeof openExternal === "function") {
+                      e.preventDefault();
+                      openExternal(PRIVACY_POLICY_URL);
+                    }
+                  },
+                },
+              }),
+            ],
           }),
         ],
       }),
