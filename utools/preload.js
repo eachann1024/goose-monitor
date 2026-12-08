@@ -383,6 +383,7 @@ function capabilityError(error) {
   return String((error && error.message) || error || "未知错误");
 }
 
+/** @returns {Promise<import("../packages/core/src/types").Capability>} */
 function getGuiCapability() {
   if (process.platform !== "darwin" && process.platform !== "win32") return Promise.resolve({ status: "unsupported" });
   if (!guiCapabilityPromise) {
@@ -392,6 +393,7 @@ function getGuiCapability() {
   return guiCapabilityPromise;
 }
 
+/** @returns {Promise<import("../packages/core/src/types").GuiSnapshot>} */
 async function getGuiSnapshot() {
   try {
     const pids = await getVisibleWindowPids();
@@ -401,6 +403,7 @@ async function getGuiSnapshot() {
   }
 }
 
+/** @returns {Promise<import("../packages/core/src/types").Capability>} */
 function getNetworkCapability() {
   if (!IS_MAC) return Promise.resolve({ status: "unsupported" });
   if (!networkCapabilityPromise) {
@@ -410,6 +413,7 @@ function getNetworkCapability() {
   return networkCapabilityPromise;
 }
 
+/** @returns {Promise<import("../packages/core/src/types").NetworkSnapshot>} */
 async function getNetworkSnapshot() {
   const sampledAt = Date.now();
   try {
@@ -591,7 +595,7 @@ async function killProcess(id, snapshotToken, pids) {
       if (!Number.isInteger(p) || p <= 1) continue;
       try {
         // 先尝试不带 /F 的优雅关闭
-        await execFileAsync("taskkill", ["/T", "/PID", String(p)], { stdio: "ignore" });
+        await execFileAsync("taskkill", ["/T", "/PID", String(p)], { windowsHide: true });
         gracefulPids.push(p);
       } catch {
         gracefulPids.push(p);
@@ -603,7 +607,7 @@ async function killProcess(id, snapshotToken, pids) {
     }
     for (const p of stillAlive) {
       try {
-        await execFileAsync("taskkill", ["/T", "/F", "/PID", String(p)], { stdio: "ignore" });
+        await execFileAsync("taskkill", ["/T", "/F", "/PID", String(p)], { windowsHide: true });
         killed.push(p);
       } catch (e) {
         if (!(await isPidAliveWin(p))) killed.push(p);

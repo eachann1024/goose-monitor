@@ -20,8 +20,10 @@ function tsrsPackage() {
   const key = `${process.platform}-${process.arch}`;
   if (key === "darwin-arm64") return "@tsrs/darwin-arm64";
   if (key === "linux-x64" || key === "linux-arm64") {
-    const report = process.report && process.report.getReport ? process.report.getReport() : null;
-    const glibc = report && report.header && report.header.glibcVersionRuntime;
+    const report = /** @type {{ header?: { glibcVersionRuntime?: string } } | null} */ (
+      process.report?.getReport?.() ?? null
+    );
+    const glibc = report?.header?.glibcVersionRuntime;
     return `@tsrs/${key}-${glibc ? "gnu" : "musl"}`;
   }
   return null;

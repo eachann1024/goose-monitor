@@ -205,6 +205,7 @@ export async function killProcess({ id, snapshotToken, allPids }) {
       try { await command("taskkill", ["/T", "/F", "/PID", String(pid)]); killed.push(pid); } catch (error) { errors.push(`PID ${pid}: ${error.message}`); }
     }
   } else {
+    const blocked = protectedPids(raw);
     for (const pid of descendants(raw, targets).filter((pid) => !blocked.has(pid) && pid > 1).sort((left, right) => right - left)) {
       try { process.kill(pid, "SIGKILL"); killed.push(pid); } catch (error) { if (error.code === "ESRCH") killed.push(pid); else errors.push(`PID ${pid}: ${error.message}`); }
     }
