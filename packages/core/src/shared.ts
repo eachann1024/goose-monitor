@@ -126,7 +126,7 @@ export function normalizeListKey(key: string): string {
   }
 }
 
-export const PRIVACY_POLICY_URL = "https://cooool.top/privacy/goose-monitor";
+export const PRIVACY_POLICY_URL = "https://goose.cooool.top/privacy/";
 
 const PROTECTED_PROCESS_NAMES = new Set([
   // macOS
