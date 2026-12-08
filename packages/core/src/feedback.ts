@@ -46,22 +46,31 @@ export interface FeedbackPageRefs {
 
 function getStoredToken(key: string): string | null {
   try {
-    const uVal = (window as any).utools?.dbStorage?.getItem?.(key);
-    if (typeof uVal === "string" && uVal) return uVal;
+    const lVal = window.localStorage?.getItem(key);
+    if (typeof lVal === "string" && lVal) {
+      // 顺手清理旧版遗留在 utools.dbStorage 中的值
+      try { (window as any).utools?.dbStorage?.removeItem?.(key); } catch {}
+      return lVal;
+    }
   } catch {}
   try {
-    const lVal = window.localStorage?.getItem(key);
-    if (typeof lVal === "string" && lVal) return lVal;
+    const uVal = (window as any).utools?.dbStorage?.getItem?.(key);
+    if (typeof uVal === "string" && uVal) {
+      // 从 dbStorage 迁移到本机 localStorage 并删除旧值
+      try { window.localStorage?.setItem(key, uVal); } catch {}
+      try { (window as any).utools?.dbStorage?.removeItem?.(key); } catch {}
+      return uVal;
+    }
   } catch {}
   return null;
 }
 
 function setStoredToken(key: string, token: string): void {
   try {
-    (window as any).utools?.dbStorage?.setItem?.(key, token);
+    window.localStorage?.setItem(key, token);
   } catch {}
   try {
-    window.localStorage?.setItem(key, token);
+    (window as any).utools?.dbStorage?.removeItem?.(key);
   } catch {}
 }
 
@@ -405,11 +414,36 @@ export function buildFeedbackPage(onBack: () => void, onSuccess: () => void): Fe
     children: [imgBtn, vidBtn, status, sendBtn],
   });
 
+  const notice = h("p", {
+    className: "pk-setting-detail",
+    style: { margin: "0 0 8px", fontSize: "12px", lineHeight: "1.5" },
+    text: "提交反馈会将你填写的正文、联系方式、附件、插件版本与系统环境（以及勾选后的 uTools 昵称）发送至 feedback-api.cooool.top，仅用于排查问题与回复反馈。",
+  });
+
+  const nicknameCheckbox = h("input", {
+    attrs: { type: "checkbox" },
+    style: { margin: "0" },
+  }) as HTMLInputElement;
+  const nicknameOption = h("label", {
+    style: {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "6px",
+      fontSize: "12px",
+      color: "var(--fg-2)",
+      cursor: "pointer",
+      userSelect: "none",
+    },
+    children: [nicknameCheckbox, document.createTextNode("附带我的 uTools 昵称")],
+  });
+
   const form = h("form", {
     className: "pk-feedback-form",
     children: [
+      notice,
       gripWrap,
       contactInput,
+      nicknameOption,
       attachmentsContainer,
       actions,
       fileImgInput,
@@ -832,8 +866,10 @@ export function buildFeedbackPage(onBack: () => void, onSuccess: () => void): Fe
     if (app.os) body.set("os", app.os);
     if (app.arch) body.set("arch", app.arch);
     if (app.lang) body.set("lang", app.lang);
-    const username = (window as any).utools?.getUser?.()?.nickname;
-    if (username) body.set("username", username);
+    if (nicknameCheckbox.checked) {
+      const username = (window as any).utools?.getUser?.()?.nickname;
+      if (username) body.set("username", username);
+    }
     selectedImages.forEach((file) => body.append("images", file));
     if (selectedVideo) body.set("video", selectedVideo);
 

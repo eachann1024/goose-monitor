@@ -348,7 +348,7 @@ function merge(raw) {
       procs: g.members.length,
       cpu: Math.round(totalCpu * 10) / 10, mem: totalMem,
       pid: main.pid, path: g.bundle || main.exe,
-      commandLine: main.commandLine || "",
+      commandLine: redactCommandLine(main.commandLine || ""),
       helpers, sys: g.sys || undefined, systemOwned: g.systemOwned || undefined, allPids,
     });
   }
@@ -432,6 +432,78 @@ async function getNetworkSnapshot() {
   }
 }
 
+function redactCommandLine(cmd) {
+  if (!cmd || typeof cmd !== "string") return "";
+  return cmd
+    // URL 里的 user:pass@
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g, "$1***$3")
+    // Authorization: Bearer <token> / Basic <token>
+    .replace(/(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"']+)/gi, "$1***")
+    .replace(/(authorization\s*[:=]\s*)([^\s"']+)/gi, "$1***")
+    // --password=xxx / --token=xxx / --secret=xxx / api_key=xxx / apikey=xxx / key=xxx
+    .replace(/((?:--?)?(?:[a-z0-9_-]*?(?:password|passwd|pwd|token|secret|apikey|api_key|api-key|access_key|private_key)|key)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1***")
+    // --password xxx / --token xxx / --secret xxx / --apikey xxx
+    .replace(/(--(?:[a-z0-9_-]*?(?:password|passwd|pwd|token|secret|apikey|api-key))\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1***")
+    // -p<xxx>（如 mysql -psecret）
+    .replace(/(^|\s)(-p)([^\s"']+)/g, "$1$2***");
+}
+
+const CRITICAL_PROCESS_NAMES = new Set([
+  // macOS
+  "launchd", "kernel_task", "windowserver", "loginwindow", "finder", "dock",
+  "systemuiserver", "mds", "mds_stores", "coreaudiod", "cfprefsd", "securityd",
+  "opendirectoryd", "distnoted", "syslogd", "configd", "notifyd", "diskarbitrationd",
+  // Windows
+  "system", "smss.exe", "smss", "csrss.exe", "csrss", "wininit.exe", "wininit",
+  "winlogon.exe", "winlogon", "services.exe", "services", "lsass.exe", "lsass",
+  "svchost.exe", "svchost", "explorer.exe", "explorer", "dwm.exe", "dwm",
+  // Linux
+  "init", "systemd", "kthreadd", "xorg", "xwayland", "dbus-daemon",
+  "systemd-udevd", "systemd-journald", "systemd-logind",
+]);
+
+function isCriticalProcessName(name) {
+  if (!name || typeof name !== "string") return false;
+  const base = name.trim().toLowerCase().replace(/^.*[\\/]/, "");
+  return CRITICAL_PROCESS_NAMES.has(base);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPidAliveUnix(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === "EPERM");
+  }
+}
+
+async function isPidAliveWin(pid) {
+  try {
+    const out = await shAsync("tasklist", ["/FI", `PID eq ${pid}`, "/NH", "/FO", "CSV"]);
+    return out.includes(`"${pid}"`);
+  } catch {
+    return false;
+  }
+}
+
+async function waitPidsExit(pids, timeoutMs, checkAlive) {
+  const deadline = Date.now() + timeoutMs;
+  let alive = [...pids];
+  while (alive.length && Date.now() < deadline) {
+    await sleep(150);
+    const next = [];
+    for (const p of alive) {
+      if (await checkAlive(p)) next.push(p);
+    }
+    alive = next;
+  }
+  return alive;
+}
+
 // 递归收集 pid 的所有后代（Unix；用本次 killProcess 已拿到的 raw 建父子表，不再 execSync）。
 function descendantsUnix(rootPids, raw) {
   const childMap = new Map();
@@ -472,6 +544,23 @@ async function killProcess(id, snapshotToken, pids) {
     ancestor = byPid.get(ancestor)?.ppid;
   }
 
+  // 系统进程与常见关键进程直接拒绝，防止误杀导致系统崩溃。
+  if (current) {
+    const hasCriticalMember =
+      Boolean(current.sys) ||
+      Boolean(current.systemOwned) ||
+      current.pid <= 1 ||
+      isCriticalProcessName(current.name) ||
+      current.allPids.some((p) => {
+        if (p <= 1) return true;
+        const proc = byPid.get(p);
+        return !!(proc && (isCriticalProcessName(proc.name) || isCriticalProcessName(proc.exe)));
+      });
+    if (hasCriticalMember) {
+      return { ok: false, killed: [], error: "受保护的系统关键进程，禁止结束" };
+    }
+  }
+
   // 只接受仍属于同一分组、且用户确认时就存在的 PID。PID 已复用到别组会被拒绝。
   let targets = current
     ? current.allPids.filter((p) => expected.has(p) && !protectedPids.has(p))
@@ -482,6 +571,7 @@ async function killProcess(id, snapshotToken, pids) {
 
   const killed = [];
   const errors = [];
+  const GRACE_MS = 3000;
 
   if (IS_WIN) {
     // taskkill /T 会递归处理子进程，因此只提交组内没有目标祖先的根，避免重复终止被误报失败。
@@ -496,27 +586,60 @@ async function killProcess(id, snapshotToken, pids) {
       }
       return true;
     });
+    const gracefulPids = [];
     for (const p of roots) {
       if (!Number.isInteger(p) || p <= 1) continue;
       try {
-        // taskkill /T 递归杀进程树（异步，不阻塞事件循环）
+        // 先尝试不带 /F 的优雅关闭
+        await execFileAsync("taskkill", ["/T", "/PID", String(p)], { stdio: "ignore" });
+        gracefulPids.push(p);
+      } catch {
+        gracefulPids.push(p);
+      }
+    }
+    const stillAlive = await waitPidsExit(gracefulPids, GRACE_MS, isPidAliveWin);
+    for (const p of gracefulPids) {
+      if (!stillAlive.includes(p)) killed.push(p);
+    }
+    for (const p of stillAlive) {
+      try {
         await execFileAsync("taskkill", ["/T", "/F", "/PID", String(p)], { stdio: "ignore" });
         killed.push(p);
       } catch (e) {
-        errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
+        if (!(await isPidAliveWin(p))) killed.push(p);
+        else errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
       }
     }
   } else {
-    // 先递归展开整棵树，再统一 SIGKILL。
-    const all = descendantsUnix(targets, raw).filter((p) => p !== SELF && p > 1);
+    // 先递归展开整棵树，过滤掉受保护 PID 与关键进程，先发 SIGTERM，等待 3 秒仍在再升级 SIGKILL。
+    const all = descendantsUnix(targets, raw).filter((p) => {
+      if (p === SELF || p <= 1 || protectedPids.has(p)) return false;
+      const proc = byPid.get(p);
+      if (proc && (isCriticalProcessName(proc.name) || isCriticalProcessName(proc.exe))) return false;
+      return true;
+    });
     // 先杀子后杀父，减少重新派生
     all.sort((a, b) => b - a);
+    const pending = [];
     for (const p of all) {
+      try {
+        process.kill(p, "SIGTERM");
+        pending.push(p);
+      } catch (e) {
+        // ESRCH（已退出）也算目标不在
+        if (e && e.code === "ESRCH") killed.push(p);
+        else errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
+      }
+    }
+    const stillAlive = await waitPidsExit(pending, GRACE_MS, (p) => Promise.resolve(isPidAliveUnix(p)));
+    for (const p of pending) {
+      if (!stillAlive.includes(p)) killed.push(p);
+    }
+    for (const p of stillAlive) {
       try {
         process.kill(p, "SIGKILL");
         killed.push(p);
       } catch (e) {
-        // ESRCH（已退出）也算目标不在
         if (e && e.code === "ESRCH") killed.push(p);
         else errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
       }

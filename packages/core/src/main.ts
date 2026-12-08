@@ -43,6 +43,8 @@ import {
   resolveKillTarget,
   hostEnterShouldKill,
   centeredSelectionScroll,
+  isProtectedProcess,
+  PRIVACY_POLICY_URL,
   type ProcessSortKey,
   type ProcessSortDir,
 } from "./shared";
@@ -73,8 +75,10 @@ import {
   durationBucket,
   flush,
   initTelemetry,
+  needsTelemetryConsent,
+  setTelemetryEnabled,
+  TELEMETRY_DISCLOSURE,
   track,
-  type TelemetryStorage,
 } from "./telemetry";
 
 const SLOW_SAMPLE_MS = 500;
@@ -93,29 +97,6 @@ function viewKind(cat: CategoryId): TelemetryView {
 function isPermissionDenied(error: unknown): boolean {
   const msg = error instanceof Error ? `${error.name} ${error.message}` : String(error || "");
   return /eperm|eacces|permission|denied|not permitted|not authorized|unauthorized|privilege|tcc|拒绝访问|权限/i.test(msg);
-}
-
-function telemetryStorage(): TelemetryStorage | undefined {
-  const db = (window as {
-    utools?: {
-      dbStorage?: {
-        getItem?(k: string): unknown;
-        setItem?(k: string, v: string): void;
-        removeItem?(k: string): void;
-      };
-    };
-  }).utools?.dbStorage;
-  if (db && typeof db.getItem === "function" && typeof db.setItem === "function") {
-    return {
-      getItem: (key) => db.getItem!(key),
-      setItem: (key, value) => db.setItem!(key, value),
-      removeItem: (key) => {
-        if (typeof db.removeItem === "function") db.removeItem(key);
-        else db.setItem!(key, "");
-      },
-    };
-  }
-  return undefined;
 }
 
 type SortKey = ProcessSortKey;
@@ -208,6 +189,18 @@ class ProcKillApp {
   private recentlyKilled = new Map<string, number>();
   private static readonly KILL_MASK_MS = 4000;
   private killingId: string | null = null;
+  private pendingKillApp: AppRow | null = null;
+  private killModal!: {
+    backdrop: HTMLElement;
+    desc: HTMLElement;
+    cancelBtn: HTMLButtonElement;
+    confirmBtn: HTMLButtonElement;
+  };
+  private consentModal!: {
+    backdrop: HTMLElement;
+    declineBtn: HTMLButtonElement;
+    acceptBtn: HTMLButtonElement;
+  };
   private static readonly NETWORK_CADENCE_MS = 5000;
   private sessionStartedAt = Date.now();
   private sessionActive = true;
@@ -294,6 +287,10 @@ class ProcKillApp {
   }
 
   private installTelemetry(): void {
+    // 清理旧版存放在 utools.dbStorage 的 goose:telemetry:v1
+    try {
+      (window as { utools?: { dbStorage?: { removeItem?(k: string): void } } }).utools?.dbStorage?.removeItem?.("goose:telemetry:v1");
+    } catch { /* ignore */ }
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") this.endSession();
       else if (document.visibilityState === "visible") this.startSessionIfNeeded();
@@ -302,7 +299,6 @@ class ProcKillApp {
     initTelemetry({
       project: "monitor",
       version: __APP_VERSION__,
-      storage: telemetryStorage(),
       theme: () => this.s.theme,
       osVersion: () => this.bridge.getOsVersion?.() ?? "",
       arch: () => this.bridge.getArch?.() ?? "",
@@ -608,10 +604,34 @@ class ProcKillApp {
     return list.filter((a) => !this.recentlyKilled.has(a.id));
   }
 
-  /** 回车 / 关闭按钮：直接强制结束，无确认弹窗。 */
+  /** 结束进程前必须二次确认；受保护的系统关键进程直接拒绝。 */
   private tryKill(app: AppRow | null): void {
     if (!app || this.killingId) return;
-    void this.doKill(app);
+    if (isProtectedProcess(app)) {
+      this.toast("受保护的系统关键进程，禁止结束");
+      return;
+    }
+    this.openKillConfirm(app);
+  }
+
+  private openKillConfirm(app: AppRow): void {
+    this.pendingKillApp = app;
+    const extra = app.procs > 1 ? `（共 ${app.procs} 个进程）` : "";
+    this.killModal.desc.textContent = `确认结束「${app.name}」（PID ${app.pid}）${extra}？程序将先尝试正常退出，3 秒未退出再强制结束。`;
+    this.killModal.backdrop.hidden = false;
+    // 默认焦点在「取消」，确认按钮默认不聚焦
+    this.killModal.cancelBtn.focus();
+  }
+
+  private closeKillConfirm(): void {
+    this.pendingKillApp = null;
+    this.killModal.backdrop.hidden = true;
+  }
+
+  private confirmKill(): void {
+    const app = this.pendingKillApp;
+    this.closeKillConfirm();
+    if (app) void this.doKill(app);
   }
 
   private toggleExpand(app: AppRow | null): void {
@@ -768,6 +788,28 @@ class ProcKillApp {
     window.addEventListener("keydown", (e) => {
       const mod = isModKey(e);
       const s = this.s;
+      const key = normalizeListKey(e.key);
+      // 首次遥测告知弹窗打开时，拦截所有列表快捷键
+      if (this.consentModal && !this.consentModal.backdrop.hidden) {
+        if (key === "Escape") {
+          e.preventDefault();
+          this.consentModal.declineBtn.click();
+        }
+        return;
+      }
+      // 结束进程二次确认弹窗打开时：Esc 取消；回车绝不直接触发确认
+      if (this.killModal && !this.killModal.backdrop.hidden) {
+        if (key === "Escape") {
+          e.preventDefault();
+          this.closeKillConfirm();
+        } else if (key === "Enter") {
+          e.preventDefault();
+          if (document.activeElement === this.killModal.cancelBtn) {
+            this.closeKillConfirm();
+          }
+        }
+        return;
+      }
       if (s.page === "settings" || s.page === "feedback") {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -782,12 +824,16 @@ class ProcKillApp {
         this.cycleCategory(e.shiftKey ? -1 : 1);
         return;
       }
-      // 搜索框保留普通输入/左右键，只把 Esc 与上下键交给结果列表。
-      // 宿主子输入框会把 Return/Up/Down 转进插件；此时不要因分类按钮等残留焦点丢掉。
+      // 搜索框保留普通输入/左右键，只把 Esc 与上下键交给结果列表；回车只做搜索确认，绝不触发结束。
       const target = e.target instanceof HTMLElement ? e.target : null;
-      const key = normalizeListKey(e.key);
       const hostSearchList = this.isUtools && isHostSearchListKey(e.key);
       if (target === this.searchInput) {
+        if (key === "Enter") {
+          e.preventDefault();
+          this.flushSearchTrack();
+          this.update();
+          return;
+        }
         const action = searchInputKeyAction(e.key);
         if (action === "clear") {
           e.preventDefault();
@@ -795,7 +841,7 @@ class ProcKillApp {
           this.update();
           return;
         }
-        if (action === "native" && !shouldTriggerKill(e.key, "search")) return;
+        if (action === "native") return;
       } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
         // 上下键：宿主转发时即使残留按钮焦点也要改选中。回车不误触设置等控件。
         if (!(hostSearchList && (key === "ArrowUp" || key === "ArrowDown"))) return;
@@ -885,13 +931,16 @@ class ProcKillApp {
     w.__prockillMoveSel = (delta: number) => {
       this.moveSel(delta < 0 ? -1 : 1);
     };
-    // 少数宿主提供子输入框回车回调；不抢焦点，只结束当前/第一条。
+    // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中。
     w.__prockillHostKey = (key: string) => {
       if (!isHostSearchListKey(key)) return;
       if (this.s.page !== "list") return;
+      if ((this.killModal && !this.killModal.backdrop.hidden) || (this.consentModal && !this.consentModal.backdrop.hidden)) return;
       const normalized = normalizeListKey(key);
-      if (normalized === "Enter") w.__prockillTryKill();
-      else if (normalized === "ArrowUp") this.moveSel(-1);
+      if (normalized === "Enter") {
+        this.flushSearchTrack();
+        this.update();
+      } else if (normalized === "ArrowUp") this.moveSel(-1);
       else if (normalized === "ArrowDown") this.moveSel(1);
     };
   }
@@ -929,7 +978,153 @@ class ProcKillApp {
     this.feedbackPage = buildFeedbackPage(() => this.setPage("list"), () => this.toast("已收到"));
     this.win.appendChild(this.feedbackPage.root);
 
+    this.killModal = this.buildKillConfirmModal();
+    this.win.appendChild(this.killModal.backdrop);
+
+    this.consentModal = this.buildTelemetryConsentModal();
+    this.win.appendChild(this.consentModal.backdrop);
+
     this.root.appendChild(this.win);
+
+    if (needsTelemetryConsent()) {
+      this.consentModal.backdrop.hidden = false;
+      window.setTimeout(() => this.consentModal.declineBtn.focus(), 0);
+    }
+  }
+
+  private buildKillConfirmModal(): {
+    backdrop: HTMLElement;
+    desc: HTMLElement;
+    cancelBtn: HTMLButtonElement;
+    confirmBtn: HTMLButtonElement;
+  } {
+    const titleId = "pk-kill-confirm-title";
+    const desc = h("p", {
+      className: "pk-setting-detail",
+      style: { margin: "0", lineHeight: "1.6", fontSize: "13px", color: "var(--fg-1)" },
+    });
+    const cancelBtn = h("button", {
+      className: "pk-button",
+      attrs: { type: "button" },
+      text: "取消",
+      on: { click: () => this.closeKillConfirm() },
+    }) as HTMLButtonElement;
+    const confirmBtn = h("button", {
+      className: "pk-button",
+      attrs: { type: "button" },
+      style: { background: "var(--danger, #dc2626)", color: "#fff", borderColor: "transparent" },
+      text: "确认结束",
+      on: { click: () => this.confirmKill() },
+    }) as HTMLButtonElement;
+    const card = h("div", {
+      className: "pk-modal-card",
+      attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
+      style: { maxWidth: "380px", gap: "14px" },
+      on: { click: (e: MouseEvent) => e.stopPropagation() },
+      children: [
+        h("div", {
+          className: "pk-modal-head",
+          children: [h("h2", { className: "pk-modal-title", attrs: { id: titleId }, text: "确认结束进程" })],
+        }),
+        desc,
+        h("div", {
+          style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" },
+          children: [cancelBtn, confirmBtn],
+        }),
+      ],
+    });
+    const backdrop = h("div", {
+      className: "pk-modal-backdrop",
+      attrs: { hidden: "" },
+      on: { click: () => this.closeKillConfirm() },
+      children: [card],
+    });
+    return { backdrop, desc, cancelBtn, confirmBtn };
+  }
+
+  private buildTelemetryConsentModal(): {
+    backdrop: HTMLElement;
+    declineBtn: HTMLButtonElement;
+    acceptBtn: HTMLButtonElement;
+  } {
+    const titleId = "pk-telemetry-consent-title";
+    const declineBtn = h("button", {
+      className: "pk-button",
+      attrs: { type: "button" },
+      text: "不开启",
+      on: {
+        click: () => {
+          setTelemetryEnabled(false);
+          backdrop.hidden = true;
+        },
+      },
+    }) as HTMLButtonElement;
+    const acceptBtn = h("button", {
+      className: "pk-button pk-button--primary",
+      attrs: { type: "button" },
+      text: "同意并开启",
+      on: {
+        click: () => {
+          setTelemetryEnabled(true);
+          backdrop.hidden = true;
+        },
+      },
+    }) as HTMLButtonElement;
+    const body = h("div", {
+      style: { display: "flex", flexDirection: "column", gap: "8px", fontSize: "12.5px", lineHeight: "1.6", color: "var(--fg-2)" },
+      children: [
+        h("div", { text: `是否允许发送匿名使用统计到 ${TELEMETRY_DISCLOSURE.host}？默认关闭，同意前不会发送任何请求。` }),
+        h("div", { text: `用途：${TELEMETRY_DISCLOSURE.purpose}。` }),
+        h("ul", {
+          style: { margin: "0", paddingLeft: "18px", display: "flex", flexDirection: "column", gap: "3px" },
+          children: TELEMETRY_DISCLOSURE.fields.map((item) => h("li", { text: item })),
+        }),
+        h("div", { text: `不会发送：${TELEMETRY_DISCLOSURE.never}。` }),
+        h("div", { text: `随时关闭：${TELEMETRY_DISCLOSURE.where}。` }),
+        h("div", {
+          children: [
+            document.createTextNode("隐私政策："),
+            h("a", {
+              attrs: { href: PRIVACY_POLICY_URL, target: "_blank", rel: "noopener noreferrer" },
+              style: { color: "var(--accent)", textDecoration: "underline" },
+              text: PRIVACY_POLICY_URL,
+              on: {
+                click: (e: MouseEvent) => {
+                  const openExternal = (window as { utools?: { shellOpenExternal?: (url: string) => void } }).utools?.shellOpenExternal;
+                  if (typeof openExternal === "function") {
+                    e.preventDefault();
+                    openExternal(PRIVACY_POLICY_URL);
+                  }
+                },
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+    const card = h("div", {
+      className: "pk-modal-card",
+      attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
+      style: { maxWidth: "460px", gap: "12px" },
+      on: { click: (e: MouseEvent) => e.stopPropagation() },
+      children: [
+        h("div", {
+          className: "pk-modal-head",
+          children: [h("h2", { className: "pk-modal-title", attrs: { id: titleId }, text: "匿名使用统计说明" })],
+        }),
+        body,
+        h("div", {
+          style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" },
+          children: [declineBtn, acceptBtn],
+        }),
+      ],
+    });
+    const backdrop = h("div", {
+      className: "pk-modal-backdrop",
+      attrs: { hidden: "" },
+      children: [card],
+    });
+    return { backdrop, declineBtn, acceptBtn };
   }
 
   private buildHeader(): HTMLElement {
@@ -1145,7 +1340,11 @@ class ProcKillApp {
 
   private updateHeader(): void {
     const s = this.s;
-    this.closeHint.disabled = !this.selApp || !!this.killingId;
+    const protectedSel = isProtectedProcess(this.selApp);
+    this.closeHint.disabled = !this.selApp || !!this.killingId || protectedSel;
+    const tip = protectedSel ? "受保护的系统关键进程，禁止结束" : "结束当前选中应用（需二次确认）";
+    this.closeHint.title = tip;
+    this.closeHint.setAttribute("aria-label", tip);
     this.closeHint.style.opacity = this.closeHint.disabled ? "0.45" : "1";
     this.closeHint.style.cursor = this.closeHint.disabled ? "default" : "pointer";
 

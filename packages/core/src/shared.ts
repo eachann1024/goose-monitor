@@ -126,10 +126,44 @@ export function normalizeListKey(key: string): string {
   }
 }
 
+export const PRIVACY_POLICY_URL = "https://cooool.top/privacy/goose-monitor";
+
+const PROTECTED_PROCESS_NAMES = new Set([
+  // macOS
+  "launchd", "kernel_task", "windowserver", "loginwindow", "finder", "dock",
+  "systemuiserver", "mds", "mds_stores", "coreaudiod", "cfprefsd", "securityd",
+  "opendirectoryd", "distnoted", "syslogd", "configd", "notifyd", "diskarbitrationd",
+  // Windows
+  "system", "smss.exe", "smss", "csrss.exe", "csrss", "wininit.exe", "wininit",
+  "winlogon.exe", "winlogon", "services.exe", "services", "lsass.exe", "lsass",
+  "svchost.exe", "svchost", "explorer.exe", "explorer", "dwm.exe", "dwm",
+  // Linux
+  "init", "systemd", "kthreadd", "xorg", "xwayland", "dbus-daemon",
+  "systemd-udevd", "systemd-journald", "systemd-logind",
+]);
+
+export function isProtectedProcessName(name: string | undefined | null): boolean {
+  if (!name) return false;
+  const base = name.trim().toLowerCase().replace(/^.*[\\/]/, "");
+  return PROTECTED_PROCESS_NAMES.has(base);
+}
+
+export function isProtectedProcess(
+  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
+): boolean {
+  if (!row) return false;
+  if (row.sys || row.systemOwned) return true;
+  if (row.pid <= 1) return true;
+  if (row.allPids?.some((p) => p <= 1)) return true;
+  if (isProtectedProcessName(row.name)) return true;
+  if (row.helpers?.some((h) => h.pid <= 1 || isProtectedProcessName(h.name))) return true;
+  return false;
+}
+
 export type EnterTarget = "list" | "search" | "interactive";
-/** Enter（含宿主转发的 Return）在列表或搜索触发直接结束；交互控件不误触。 */
+/** Enter（含宿主转发的 Return）仅在列表触发结束确认；搜索框与交互控件绝不触发结束。 */
 export function shouldTriggerKill(key: string, target: EnterTarget): boolean {
-  return normalizeListKey(key) === "Enter" && (target === "list" || target === "search");
+  return normalizeListKey(key) === "Enter" && target === "list";
 }
 
 /** 宿主子输入框会转给插件的列表键：回车与上下。打字时光标键仍留给输入框。 */
@@ -143,14 +177,14 @@ export function resolveKillTarget<T>(selected: T | null | undefined, visible: re
   return selected ?? visible[0] ?? null;
 }
 
-/** 子输入框回车：仅列表页、且焦点不在交互控件时结束进程。 */
+/** 列表回车：仅列表页、且焦点不在交互控件时触发结束确认。 */
 export function hostEnterShouldKill(
   key: string,
   page: "list" | "settings",
   targetInteractive: boolean,
 ): boolean {
   if (page !== "list" || targetInteractive) return false;
-  return shouldTriggerKill(key, "search");
+  return shouldTriggerKill(key, "list");
 }
 
 export interface CenterScrollInput {

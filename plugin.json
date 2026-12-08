@@ -1,7 +1,7 @@
 {
   "name": "goose-monitor",
   "pluginName": "鹅的监控 进程管理器",
-  "description": "高密度进程管理器。归并应用子进程，支持 uTools 搜索、键盘导航、可见窗口与真实网络速率视图。",
+  "description": "高密度进程管理器。归并应用子进程，支持 uTools 搜索、键盘导航、可见窗口与真实网络速率视图。可选匿名使用统计默认关闭，仅在同意后发往 feedback-api.cooool.top，可随时在设置中关闭。隐私政策：https://cooool.top/privacy/goose-monitor",
   "author": "鹅的监控",
   "homepage": "https://github.com/eachann1024/goose-monitor",
   "version": "0.1.0",

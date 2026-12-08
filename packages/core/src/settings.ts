@@ -6,8 +6,10 @@ import {
   isTelemetryEnabled,
   setTelemetryEnabled,
   subscribeTelemetry,
+  TELEMETRY_DISCLOSURE,
   telemetryPreview,
 } from "./telemetry";
+import { PRIVACY_POLICY_URL } from "./shared";
 
 export const SHOW_PID_PREF_KEY = "pk_show_pid";
 export const SHOW_PORTS_PREF_KEY = "pk_show_ports";
@@ -151,10 +153,44 @@ export function buildSettingsPage(
   );
   const telemetry = settingRow(
     "发送匿名使用统计",
-    "只统计功能使用次数和报错类型，不含进程名、路径、窗口标题或网络地址，关闭后会删除匿名编号。",
+    `默认关闭。开启后将匿名统计发往 ${TELEMETRY_DISCLOSURE.host}，用于${TELEMETRY_DISCLOSURE.purpose}。${TELEMETRY_DISCLOSURE.never}。`,
     isTelemetryEnabled(),
     () => setTelemetryEnabled(telemetry.sw.getAttribute("aria-checked") !== "true"),
   );
+  const telemetryDisclosure = h("div", {
+    className: "pk-setting-detail",
+    style: {
+      padding: "0 14px 12px",
+      display: "flex",
+      flexDirection: "column",
+      gap: "4px",
+      lineHeight: "1.5",
+    },
+    children: [
+      h("div", { text: `上报域名：${TELEMETRY_DISCLOSURE.host}` }),
+      h("div", { text: `上报内容：${TELEMETRY_DISCLOSURE.fields.join("；")}` }),
+      h("div", { text: `不会上报：${TELEMETRY_DISCLOSURE.never}` }),
+      h("div", {
+        children: [
+          document.createTextNode("隐私政策："),
+          h("a", {
+            attrs: { href: PRIVACY_POLICY_URL, target: "_blank", rel: "noopener noreferrer" },
+            style: { color: "var(--accent)", textDecoration: "underline" },
+            text: PRIVACY_POLICY_URL,
+            on: {
+              click: (e: MouseEvent) => {
+                const openExternal = (window as { utools?: { shellOpenExternal?: (url: string) => void } }).utools?.shellOpenExternal;
+                if (typeof openExternal === "function") {
+                  e.preventDefault();
+                  openExternal(PRIVACY_POLICY_URL);
+                }
+              },
+            },
+          }),
+        ],
+      }),
+    ],
+  });
 
   let previewBtn!: HTMLButtonElement;
   const closePreview = (): boolean => {
@@ -204,7 +240,7 @@ export function buildSettingsPage(
     attrs: { role: "group", "aria-label": "隐私与统计" },
     children: [
       h("div", { className: "pk-settings-label", text: "隐私与统计" }),
-      h("div", { className: "pk-settings-rows", children: [telemetry.row] }),
+      h("div", { className: "pk-settings-rows", children: [telemetry.row, telemetryDisclosure] }),
       h("div", { className: "pk-settings-actions", children: [previewBtn] }),
     ],
   });
