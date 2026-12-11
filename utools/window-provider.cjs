@@ -1,4 +1,5 @@
 const { execFile } = require("node:child_process");
+const { VISIBLE_WINDOWS_CSHARP, winWorker } = require("./win-worker.cjs");
 
 const MAC_JXA = String.raw`
 ObjC.import('Cocoa');
@@ -19,38 +20,13 @@ function run() {
   return JSON.stringify([...new Set(pids)]);
 }`;
 
-const WINDOWS_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-Add-Type @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-public static class GooseVisibleWindows {
-  const int DWMWA_CLOAKED = 14;
-  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr p);
-  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
-  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
-  public static uint[] GetPids() {
-    var found = new HashSet<uint>();
-    EnumWindows((hWnd, _) => {
-      if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
-      RECT r; if (!GetWindowRect(hWnd, out r) || r.Right-r.Left <= 1 || r.Bottom-r.Top <= 1) return true;
-      int cloaked = 0; if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
-      uint pid; GetWindowThreadProcessId(hWnd, out pid); if (pid > 0) found.Add(pid);
-      return true;
-    }, IntPtr.Zero);
-    var result = new uint[found.Count]; found.CopyTo(result); return result;
-  }
-}
-'@
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-[GooseVisibleWindows]::GetPids() | ConvertTo-Json -Compress
-`;
+// 单次执行版：只有注入了自定义 execFile（测试）时才用；正常运行走常驻采集进程，不用每次编译。
+const WINDOWS_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type @'" + VISIBLE_WINDOWS_CSHARP + "'@",
+  "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+  "[GooseVisibleWindows]::GetPids() | ConvertTo-Json -Compress",
+].join("\n");
 
 function parsePidJson(text) {
   const value = JSON.parse(String(text || "null"));
@@ -72,6 +48,7 @@ async function getVisibleWindowPids(platform = process.platform, execFileImpl = 
     return parsePidJson(stdout);
   }
   if (platform === "win32") {
+    if (execFileImpl === execFile) return parsePidJson(await winWorker().request("windows", "", 8000));
     const stdout = await run(execFileImpl, "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], {
       encoding: "utf8", timeout: 3000, maxBuffer: 2 * 1024 * 1024, windowsHide: true,
     });

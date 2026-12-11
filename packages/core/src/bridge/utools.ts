@@ -17,6 +17,10 @@ export class UtoolsBridge implements PlatformBridge {
     return (await window.gooseMonitor!.listProcesses(category)) as AppRow[];
   }
 
+  getCachedProcesses(category: CategoryId): AppRow[] | null {
+    return window.gooseMonitor!.getCachedProcesses?.(category) ?? null;
+  }
+
   async killProcess(row: AppRow): Promise<KillResult> {
     const pids = row.allPids && row.allPids.length ? row.allPids : [row.pid];
     return (await window.gooseMonitor!.killProcess(row.id, row.snapshotToken, pids)) as KillResult;

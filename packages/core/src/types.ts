@@ -106,6 +106,8 @@ export interface PlatformBridge {
   getNetworkSnapshot(): Promise<NetworkSnapshot>;
   /** 列出某分类下的进程组（已做 Helper 合并）。 */
   listProcesses(category: CategoryId): Promise<AppRow[]>;
+  /** 同步取上一次采集的结果，用来在新数据到达前先画出列表；没有则返回 null。 */
+  getCachedProcesses?(category: CategoryId): AppRow[] | null;
   /** 结束一个进程组（含其所有子进程）。 */
   killProcess(row: AppRow): Promise<KillResult>;
   /** 持久化界面偏好。 */

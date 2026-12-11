@@ -45,6 +45,7 @@ export interface UtoolsApi {
 
 export interface GooseMonitorApi {
   listProcesses(category: string): Promise<AppRow[]>;
+  getCachedProcesses?(category: string): AppRow[] | null;
   killProcess(id: string, snapshotToken: string, pids: number[]): Promise<KillResult>;
   getRuntimePlatform(): RuntimePlatform;
   getOsVersion?: () => string;
@@ -66,6 +67,7 @@ declare global {
     __prockillOut?: () => void;
     __prockillSubInput?: (text: string) => void;
     __prockillTryKill?: () => void;
+    __prockillIconsReady?: () => void;
     __prockillMoveSel?: (delta: number) => void;
     __prockillHostKey?: (key: string) => void;
     __prockillHostInactive?: boolean;

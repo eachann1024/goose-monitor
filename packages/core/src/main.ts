@@ -606,6 +606,36 @@ class ProcKillApp {
     this.bridge.setPref(QUERY_PREF_KEY, this.s.query);
   }
 
+  // 新数据还在采集时，先用上一次采集的结果把列表画出来，不显示空白的加载态。
+  // 「界面」「网络」要靠窗口和流量采样才知道该列哪些行，没法用旧结果代替。
+  private primeFromCache(): void {
+    const cat = this.s.cat;
+    if (cat === "gui" || cat === "net") return;
+    const cached = this.bridge.getCachedProcesses?.(cat);
+    if (!cached || !cached.length) return;
+    this.s.list = this.maskKilled(cached);
+    this.invalidateVisible();
+    this.s.loading = false;
+  }
+
+  // 图标是后台取的，取到后只把图标补到现有的行上，不重新采集。
+  private applyReadyIcons(): void {
+    const cached = this.bridge.getCachedProcesses?.("all");
+    if (!cached) return;
+    const icons = new Map<string, string>();
+    for (const row of cached) if (row.iconUrl) icons.set(row.id, row.iconUrl);
+    let changed = false;
+    this.s.list = this.s.list.map((row) => {
+      const url = icons.get(row.id);
+      if (!url || row.iconUrl === url) return row;
+      changed = true;
+      return { ...row, iconUrl: url };
+    });
+    if (!changed) return;
+    this.invalidateVisible();
+    this.update();
+  }
+
   private setCat(cat: CategoryId): void {
     if (cat === this.s.cat || !this.categories.some((category) => category.id === cat)) return;
     this.s.cat = cat;
@@ -622,6 +652,7 @@ class ProcKillApp {
     this.invalidateVisible();
     this.s.networkUsage.clear();
     this.clearAllRows();
+    this.primeFromCache();
     this.update();
     this.requestRefresh();
   }
@@ -823,6 +854,7 @@ class ProcKillApp {
       this.setSearch(typeof keyword === "string" ? keyword : "", true);
       this.requestRefresh();
     };
+    w.__prockillIconsReady = () => this.applyReadyIcons();
     w.__prockillOut = () => {
       this.stopPolling();
       void flush(true);
@@ -1679,11 +1711,9 @@ class ProcKillApp {
     if (this.bridge.name !== "utools" || typeof (window as { utools?: { onPluginEnter?: unknown } }).utools?.onPluginEnter !== "function") {
       this.trackOpen();
     }
-    const [gui, network] = await Promise.all([
-      this.bridge.getGuiCapability(),
-      this.bridge.getNetworkCapability(),
-    ]);
-    this.categories = visibleCategories(gui.status === "supported", network.status === "supported");
+    // 先按系统默认有的分类把界面画出来，能力探测放到后面：它要跑系统命令，不能让列表等它。
+    const platform = this.bridge.runtimePlatform;
+    this.categories = visibleCategories(platform !== "linux", platform === "mac");
     this.s.cat = restoreCategory(this.savedCategory, this.categories);
     if (this.s.cat !== this.savedCategory) this.bridge.setPref(CATEGORY_PREF_KEY, "all");
     // 可见分类就绪后，按最终分类再校正一次排序偏好。
@@ -1696,8 +1726,24 @@ class ProcKillApp {
     this.installUtoolsHooks();
     this.installThemeWatch();
     this.installPollingLifecycle();
+    this.primeFromCache();
     this.update();
     this.requestRefresh();
+    void this.confirmCapabilities();
+  }
+
+  // 探测结果出来后，把这台机器上用不了的分类收起来；正停在那个分类上就退回「全部」。
+  private async confirmCapabilities(): Promise<void> {
+    const [gui, network] = await Promise.all([
+      this.bridge.getGuiCapability(),
+      this.bridge.getNetworkCapability(),
+    ]);
+    const confirmed = visibleCategories(gui.status === "supported", network.status === "supported");
+    const removed = this.categories.filter((category) => !confirmed.some((item) => item.id === category.id));
+    if (!removed.length) return;
+    for (const category of removed) this.categoryBtns[category.id].btn.style.display = "none";
+    this.categories = confirmed;
+    if (removed.some((category) => category.id === this.s.cat)) this.setCat("all");
   }
 }
 

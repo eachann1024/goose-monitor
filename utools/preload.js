@@ -6,6 +6,7 @@ if (window.ztools) {
    暴露 window.gooseMonitor 给前端 bridge 调用。源码保持可读（uTools 审核要求，不混淆）。 */
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { inferRole, linuxExecutableFromCommand, findExecutableTreeRootPid, serviceDisplayName, macProcessFields, inheritBundleExecutables } = require("./process-role.cjs");
@@ -96,62 +97,21 @@ function isGraphicalApp(exe) {
     exe.includes("/.local/share/applications") || exe.includes("/usr/share/applications");
 }
 
-/* ---- 真实应用图标抓取 ----
-   macOS：定位 .app bundle → 读 Info.plist 的 CFBundleIconFile（PlistBuddy）→ sips 转
-          64×64 PNG → base64 data URL，交前端 <img> 显示真实图标；失败缓存 null 降级字形方块。
-   Windows / Linux：暂未实现真实抓取，缓存 null 降级。
-   缓存按应用包路径去重，含「已失败」负缓存，避免每次刷新重复跑 sips（开销大）。 */
-const fs = require("node:fs");
-const ICON_CACHE_LIMIT = 256;
-const ICON_CACHE = new Map(); // bundle -> data URL | null（null=已尝试且失败）
-const ICON_REQUESTS = new Map();
+/* ---- 真实应用图标 ----
+   三个系统的取法都在 icon-provider.cjs。列表从不等图标：有缓存的立刻贴上，没缓存的后台取，
+   取到后调前端的 window.__prockillIconsReady 让列表重画一遍。 */
+const { createIconProvider } = require("./icon-provider.cjs");
+const { winWorker, parseProcs, createCpuTracker } = require("./win-worker.cjs");
 
-function bundleRootMac(p) {
-  if (!p) return null;
-  const idx = p.indexOf(".app/");
-  if (idx >= 0) return p.slice(0, idx + 4);
-  if (p.endsWith(".app")) return p;
-  return null;
-}
-
-// 在 bundle 内定位主图标 .icns：① 读 Info.plist 的 CFBundleIconFile；② 退化为 Resources 下第一个 .icns。
-async function locateIcns(bundle) {
-  const resources = path.join(bundle, "Contents/Resources");
-  const plist = path.join(bundle, "Contents/Info.plist");
-  if (fs.existsSync(plist)) {
-    try {
-      const name = (await shAsync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleIconFile", plist], 1 << 20)).trim();
-      if (name) {
-        const fname = /\.icns$/i.test(name) ? name : name + ".icns";
-        const candidate = path.join(resources, fname);
-        if (fs.existsSync(candidate)) return candidate;
-      }
-    } catch (_) { /* 无该键或解析失败，走退化 */ }
-  }
-  try {
-    for (const f of fs.readdirSync(resources)) {
-      if (/\.icns$/i.test(f)) return path.join(resources, f);
-    }
-  } catch (_) { /* Resources 不存在 */ }
-  return null;
-}
-
-// 不同应用包可能同时转换，唯一序号避免临时输出互相覆盖。
-let TMP_SEQ = 0;
-
-// 用系统 sips 把 .icns 转 64×64 PNG 临时文件，读回 base64（sips 不支持写 stdout）。
-async function icnsToDataUrl(icns) {
-  const tmp = path.join(os.tmpdir(), "prockill-icon-" + simpleHash(icns) + "-" + (TMP_SEQ++) + ".png");
-  try {
-    await shAsync("sips", ["-s", "format", "png", "-z", "64", "64", icns, "--out", tmp], 1 << 20);
-    const buf = fs.readFileSync(tmp);
-    return "data:image/png;base64," + buf.toString("base64");
-  } catch (_) {
-    return null;
-  } finally {
-    try { fs.unlinkSync(tmp); } catch (_) {}
-  }
-}
+const iconProvider = createIconProvider({
+  onReady: () => {
+    if (typeof window.__prockillIconsReady === "function") window.__prockillIconsReady();
+  },
+  winIcons: async (files) => {
+    const payload = Buffer.from(JSON.stringify(files), "utf8").toString("base64");
+    return JSON.parse(await winWorker().request("icons", payload, 20000));
+  },
+});
 
 function simpleHash(s) {
   let h = 0;
@@ -159,41 +119,8 @@ function simpleHash(s) {
   return h.toString(36);
 }
 
-// 以应用包路径去重，复用同一次图标转换。只保留最近使用的图标和失败记录。
-async function iconDataUrl(appPath) {
-  const bundle = bundleRootMac(appPath);
-  if (!bundle) return null;
-  if (ICON_CACHE.has(bundle)) {
-    const cached = ICON_CACHE.get(bundle);
-    ICON_CACHE.delete(bundle);
-    ICON_CACHE.set(bundle, cached);
-    return cached;
-  }
-  const pending = ICON_REQUESTS.get(bundle);
-  if (pending) return pending;
-
-  const request = locateIcns(bundle)
-    .then((icns) => icns ? icnsToDataUrl(icns) : null)
-    .then((result) => {
-      ICON_CACHE.set(bundle, result);
-      if (ICON_CACHE.size > ICON_CACHE_LIMIT) ICON_CACHE.delete(ICON_CACHE.keys().next().value);
-      return result;
-    })
-    .finally(() => ICON_REQUESTS.delete(bundle));
-  ICON_REQUESTS.set(bundle, request);
-  return request;
-}
-
-// 给一批行并发补充真实图标（仅 GUI/非 sys 行；sys 行用字形方块即可）。
-// 已带缓存，重复刷新基本零开销；首轮并发抓取，单个失败不影响其它行。
-async function attachIcons(rows) {
-  if (!IS_MAC) return rows; // 目前仅 macOS 抓真实图标
-  await Promise.all(rows.map(async (r) => {
-    if (r.sys) return;
-    const url = await iconDataUrl(r.path);
-    if (url) r.iconUrl = url;
-  }));
-  return rows;
+function attachIcons(rows) {
+  return iconProvider.attach(rows);
 }
 
 /* ---- 采集原始进程（异步，不阻塞事件循环）---- */
@@ -241,37 +168,12 @@ async function rawProcsUnix() {
   }
   return list;
 }
+// Windows：进程表来自常驻的 PowerShell（见 win-worker.cjs），一次查询拿全路径、父子、内存和
+// 累计 CPU 时间；占用率由相邻两次采样的累计时间之差算出，不再查又慢又容易超时的性能计数器表。
+const winCpu = createCpuTracker(os.cpus().length);
 async function rawProcsWin() {
-  // 进程基础信息（路径/父子/内存）来自 Win32_Process；
-  // CPU% 来自 Win32_PerfFormattedData_PerfProc_Process 的 PercentProcessorTime（已格式化，
-  // 无需两次采样），按 IDProcess 关联。再除以逻辑核数归一到 0-100。
-  const ps = [
-    // 强制 stdout 为 UTF-8：否则 Win PowerShell 默认用控制台代码页（如 GBK/936）输出，
-    // 中文进程名（如「企业微信」）的 UTF-8 字节会被 Node 的 utf8 解码读成乱码
-    // （表现为 M-dM-<M-^A… 这类 latin1 风格高位字节）。与下方 shAsync 的 encoding:"utf8" 对齐。
-    // try/catch：stdout 被重定向到管道（execFile 即如此）时，PS 5.x 设 OutputEncoding 可能抛
-    // 「handle is invalid」，吞掉即可，不让采集整体失败。
-    "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {};",
-    "$OutputEncoding = [Text.UTF8Encoding]::new($false);",
-    "$cores = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors;",
-    "if (-not $cores) { $cores = 1 }",
-    "$perf = @{};",
-    // 排除 _Total / Idle 伪实例（IDProcess=0，值为 ~100*cores），避免污染真实进程
-    "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -gt 0 } | ForEach-Object { $perf[[int]$_.IDProcess] = [double]$_.PercentProcessorTime };",
-    "Get-CimInstance Win32_Process | ForEach-Object {",
-    "  $c = $perf[[int]$_.ProcessId]; if (-not $c) { $c = 0 }",
-    "  [pscustomobject]@{ pid=$_.ProcessId; ppid=$_.ParentProcessId; startedAt=$_.CreationDate; mem=$_.WorkingSetSize; exe=$_.ExecutablePath; name=$_.Name; commandLine=$_.CommandLine; cpu=[math]::Round($c / $cores, 1) }",
-    "} | ConvertTo-Json -Compress",
-  ].join(" ");
-  const out = await shAsync("powershell", ["-NoProfile", "-Command", ps], 64 * 1024 * 1024);
-  let arr = JSON.parse(out);
-  if (!Array.isArray(arr)) arr = [arr];
-  return arr.map((p) => ({
-    pid: p.pid, ppid: p.ppid || 0, cpu: p.cpu || 0,
-    startedAt: String(p.startedAt || ""),
-    memMb: (p.mem || 0) / 1024 / 1024,
-    exe: p.exe || "", name: p.name || "", commandLine: p.commandLine || "",
-  }));
+  const { now, list } = parseProcs(await winWorker().request("procs"));
+  return winCpu(now, list);
 }
 async function rawProcs() {
   try {
@@ -355,6 +257,43 @@ function merge(raw) {
   return rows;
 }
 
+/* ---- 上一次的进程快照 ----
+   打开插件时新数据要等采集（Windows 冷启动约一秒），这段时间先把上一次的列表画出来，
+   新数据到了再替换。内存里一直留着最近一次；退出插件时写一份到临时目录，下次冷启动也能用。
+   存的是筛选前的全部行，不含图标（图标另有缓存）。结束进程前会重新核对，旧行不会误杀。 */
+const SNAPSHOT_FILE = path.join(os.tmpdir(), "goose-monitor-last-v1.json");
+const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+let lastSnapshot = null;
+
+function loadSnapshotFromDisk() {
+  try {
+    const stored = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, "utf8"));
+    if (stored && Array.isArray(stored.rows) && Date.now() - stored.savedAt < SNAPSHOT_MAX_AGE_MS) return stored.rows;
+  } catch (_) { /* 第一次运行或文件损坏 */ }
+  return null;
+}
+
+function saveSnapshotToDisk() {
+  if (!lastSnapshot) return;
+  const rows = lastSnapshot.map(({ iconUrl, ...row }) => row);
+  // 行里有命令行，只让当前用户可读（Linux 的 /tmp 是所有用户共用的）。
+  fs.writeFile(SNAPSHOT_FILE, JSON.stringify({ savedAt: Date.now(), rows }), { mode: 0o600 }, () => {});
+}
+
+// 从全部行里取出某个分类要显示的行，并贴上已缓存的图标。
+function rowsForCategory(all, category) {
+  let rows = all;
+  if (category === "bg") rows = rows.filter((r) => r.sys);
+  rows = [...rows].sort(category === "cpu" ? (a, b) => b.cpu - a.cpu : (a, b) => b.mem - a.mem);
+  return attachIcons(rows);
+}
+
+/** 同步返回上一次快照里该分类的行；没有快照返回 null。 */
+function getCachedProcesses(category) {
+  if (!lastSnapshot) lastSnapshot = loadSnapshotFromDisk();
+  return lastSnapshot ? rowsForCategory(lastSnapshot, category) : null;
+}
+
 async function listByCategory(category) {
   const [raw, portsByPid] = await Promise.all([
     rawProcs(),
@@ -363,18 +302,15 @@ async function listByCategory(category) {
       return new Map();
     }),
   ]);
-  let rows = merge(raw);
+  const rows = merge(raw);
   attachListenPorts(rows, portsByPid);
-
-  if (category === "bg") {
-    rows = rows.filter((r) => r.sys);
-  } else if (category === "cpu") {
-    rows.sort((a, b) => b.cpu - a.cpu);
-    return await attachIcons(rows);
-  }
-  rows.sort((a, b) => b.mem - a.mem);
-  return await attachIcons(rows);
+  lastSnapshot = rows;
+  return rowsForCategory(rows, category);
 }
+
+// Windows 拉起常驻采集进程要一秒左右：preload 一加载就先采一次，界面来要数据时它已经就绪，
+// 同时也给 CPU 占用率留下一个可比的起点。
+if (IS_WIN) rawProcsWin().catch(() => {});
 
 let guiCapabilityPromise = null;
 let networkCapabilityPromise = null;
@@ -429,7 +365,7 @@ async function getNetworkSnapshot() {
     const rows = merge(after);
     attachListenPorts(rows, portsByPid);
     const apps = aggregateNetworkUsage(rows, rates, before, after);
-    await attachIcons(apps.map((item) => item.app));
+    attachIcons(apps.map((item) => item.app));
     return { status: "supported", sampledAt, windowMs: 1000, apps };
   } catch (error) {
     return { status: "error", sampledAt, apps: [], error: capabilityError(error) };
@@ -664,6 +600,7 @@ window.gooseMonitor = {
   getNetworkCapability,
   getNetworkSnapshot,
   listProcesses: (category) => Promise.resolve(listByCategory(category)),
+  getCachedProcesses,
   killProcess: (id, snapshotToken, pids) => killProcess(id, snapshotToken, pids),
 };
 
@@ -780,6 +717,8 @@ window.gooseMonitor = {
   if (typeof utools.onPluginEnter === "function") {
     utools.onPluginEnter((entry) => {
       window.__prockillHostInactive = false;
+      // 常驻采集进程闲置会退出，进入时先拉起来，不等界面第一次请求。
+      if (IS_WIN) rawProcsWin().catch(() => {});
       syncAttachedChrome(readAttachedWindow());
       // 必须在 setSubInput 前读取；部分宿主会在安装回调时先发送空文本。
       let savedQuery = "";
@@ -815,6 +754,7 @@ window.gooseMonitor = {
   if (typeof utools.onPluginOut === "function") {
     utools.onPluginOut(() => {
       window.__prockillHostInactive = true;
+      saveSnapshotToDisk();
       if (enterTimer !== null) {
         clearInterval(enterTimer);
         enterTimer = null;

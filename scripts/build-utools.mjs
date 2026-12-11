@@ -66,6 +66,8 @@ copyFileSync(resolve(utoolsDir, "plugin-state.cjs"), resolve(out, "plugin-state.
 copyFileSync(resolve(utoolsDir, "window-provider.cjs"), resolve(out, "window-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "network-provider.cjs"), resolve(out, "network-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "port-provider.cjs"), resolve(out, "port-provider.cjs"));
+copyFileSync(resolve(utoolsDir, "win-worker.cjs"), resolve(out, "win-worker.cjs"));
+copyFileSync(resolve(utoolsDir, "icon-provider.cjs"), resolve(out, "icon-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "plugin.json"), resolve(out, "plugin.json"));
 
 // 3. logo：使用仓库内专用的 256×256 PNG；构建时直接解析 PNG 头验证，跨平台一致。
