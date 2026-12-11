@@ -185,6 +185,7 @@ class ProcKillApp {
   private pendingScrollDirection: -1 | 1 | null = null;
   private pendingExpandScrollId: string | null = null;
   private selectionFallbackIndex = 0;
+  private safeCaretNav = false;
   private loadSeq = 0;
   // 刚 kill 掉的进程组 id → 遮罩到期时间（performance.now ms）。
   // 防两类“复活”：① kill 时已在途的 list 响应整包写回；② 真实后端进程退出有延迟，
@@ -665,6 +666,7 @@ class ProcKillApp {
   }
 
   private setQuery(query: string): void {
+    this.safeCaretNav = false;
     this.selectionFallbackIndex = 0;
     // 搜索结果变化后默认选中第一条，避免沿用仍然命中的旧选中项。
     this.setSelectedKey(null);
@@ -711,6 +713,7 @@ class ProcKillApp {
   }
 
   private setCat(cat: CategoryId): void {
+    this.safeCaretNav = false;
     if (cat === this.s.cat || !this.categories.some((category) => category.id === cat)) return;
     // 在改 DOM 前归零滚动位置，避免 update() 后写入 scrollTop 触发同步强制回流。
     if (this.scroll && this.scroll.scrollTop !== 0) this.scroll.scrollTop = 0;
@@ -770,6 +773,7 @@ class ProcKillApp {
   // ---------- 键盘 ----------
   private setPage(page: "list" | "settings" | "feedback"): void {
     if (this.s.page === page) return;
+    this.safeCaretNav = false;
     if (this.s.page === "settings") this.settingsPage.closePreview();
     this.s.page = page;
     this.update();
@@ -893,6 +897,10 @@ class ProcKillApp {
         e.preventDefault();
         this.setExpanded(this.selApp, key === "ArrowRight");
       } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
+        if (this.safeCaretNav) {
+          e.preventDefault();
+          return;
+        }
         e.preventDefault();
         this.tryKill(resolveKillTarget(this.selApp, v), mod);
       } else if (e.key === "r" && mod) {
@@ -915,6 +923,7 @@ class ProcKillApp {
     const w = window as any;
     // 进入插件：先按 uTools 当前主题校准（auto 模式），再带词进入。
     w.__prockillEnter = (keyword: string) => {
+      this.safeCaretNav = false;
       this.syncAutoTheme();
       this.blurPluginChrome();
       this.trackOpen();
@@ -928,6 +937,7 @@ class ProcKillApp {
     };
     // uTools 顶部子输入框实时驱动过滤（text 可能为空 → 清空过滤）。
     w.__prockillSubInput = (text: string) => {
+      this.safeCaretNav = false;
       const q = typeof text === "string" ? text : "";
       this.blurPluginChrome();
       this.setQuery(q);
@@ -961,9 +971,15 @@ class ProcKillApp {
 
   private moveSel(direction: -1 | 1): void {
     if (this.s.page !== "list") return;
-    const activeCaret =
-      document.activeElement instanceof HTMLElement &&
-      !!document.activeElement.closest("[data-row-action='expand']");
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const fromCatTab = !!activeEl?.closest(".pk-cat-tab");
+    const fromNonListControl =
+      fromCatTab ||
+      activeEl === this.searchInput ||
+      !!activeEl?.closest(".pk-list-head button");
+    const fromCaret =
+      !!activeEl?.closest("[data-row-action='expand']") ||
+      (this.safeCaretNav && !fromNonListControl);
     const v = this.visible;
     const current = this.s.selectedKey
       ? v.findIndex((row) => processSelectionKey(row) === this.s.selectedKey)
@@ -973,13 +989,20 @@ class ProcKillApp {
     this.selectionFallbackIndex = Math.max(0, next);
     this.pendingScrollDirection = direction;
     this.update();
-    if (activeCaret && next >= 0 && next !== current) {
+    if (fromCatTab && v.length > 0) {
+      this.safeCaretNav = false;
+      this.scroll?.focus({ preventScroll: true });
+    } else if (fromCaret && next >= 0 && next !== current) {
       const nextRef = this.rows.get(v[next].id);
       if (nextRef && !nextRef.caret.disabled) {
+        this.safeCaretNav = false;
         nextRef.caret.focus({ preventScroll: true });
       } else {
+        this.safeCaretNav = true;
         this.scroll?.focus({ preventScroll: true });
       }
+    } else if (!fromCaret) {
+      this.safeCaretNav = false;
     }
   }
 
@@ -1344,10 +1367,20 @@ class ProcKillApp {
     this.rebuildListHeader();
 
     // 列表滚动区（持久）
+    const clearSafeCaretNavOnPointer = (e: Event) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (!target?.closest("[data-row-action='expand']")) {
+        this.safeCaretNav = false;
+      }
+    };
     this.scroll = h("div", {
       className: "scroll",
       attrs: { id: "pk-scroll", role: "listbox", tabindex: "0", "aria-label": "进程列表，使用上下方向键移动选择，左右方向键展开或收起子进程，Tab 切换分组" },
       style: { flex: "1 1 auto", minHeight: "0", overflowY: "auto" },
+      on: {
+        pointerdown: clearSafeCaretNavOnPointer,
+        mousedown: clearSafeCaretNavOnPointer,
+      },
     });
     // 加载骨架（Tab 切换 / 首屏）与文案空态（无数据 / 错误）
     this.skeletonEl = this.buildSkeleton();
@@ -1827,6 +1860,7 @@ class ProcKillApp {
     return this.visible.find((a) => a.id === id) || null;
   }
   private selectById(id: string, focusList = true): void {
+    this.safeCaretNav = false;
     const index = this.visible.findIndex((a) => a.id === id);
     const app = index >= 0 ? this.visible[index] : null;
     if (app) {
