@@ -2,6 +2,7 @@ import type {
   AppRow,
   Capability,
   GuiSnapshot,
+  KillOptions,
   KillResult,
   NetworkSnapshot,
   RuntimePlatform,
@@ -46,12 +47,13 @@ export interface UtoolsApi {
 export interface GooseMonitorApi {
   listProcesses(category: string): Promise<AppRow[]>;
   getCachedProcesses?(category: string): AppRow[] | null;
-  killProcess(id: string, snapshotToken: string, pids: number[]): Promise<KillResult>;
+  killProcess(id: string, snapshotToken: string, pids: number[], options?: KillOptions): Promise<KillResult>;
   getRuntimePlatform(): RuntimePlatform;
   getOsVersion?: () => string;
   getArch?: () => string;
   getGuiCapability(): Promise<Capability>;
   getGuiSnapshot(): Promise<GuiSnapshot>;
+  getCachedGuiSnapshot?(): GuiSnapshot | null;
   getNetworkCapability(): Promise<Capability>;
   getNetworkSnapshot(): Promise<NetworkSnapshot>;
 }

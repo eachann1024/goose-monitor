@@ -65,6 +65,11 @@ export interface KillResult {
   error?: string;
 }
 
+export interface KillOptions {
+  /** 是否允许结束系统/后台进程（需用户通过组合键或确认按钮显式触发）。 */
+  allowSystem?: boolean;
+}
+
 export type CapabilityStatus = "supported" | "unsupported" | "unavailable";
 export interface Capability {
   status: CapabilityStatus;
@@ -102,6 +107,8 @@ export interface PlatformBridge {
   readonly runtimePlatform: RuntimePlatform;
   getGuiCapability(): Promise<Capability>;
   getGuiSnapshot(): Promise<GuiSnapshot>;
+  /** 同步取上一次采集到的可见窗口快照；尚未采集过返回 null。 */
+  getCachedGuiSnapshot?(): GuiSnapshot | null;
   getNetworkCapability(): Promise<Capability>;
   getNetworkSnapshot(): Promise<NetworkSnapshot>;
   /** 列出某分类下的进程组（已做 Helper 合并）。 */
@@ -109,7 +116,7 @@ export interface PlatformBridge {
   /** 同步取上一次采集的结果，用来在新数据到达前先画出列表；没有则返回 null。 */
   getCachedProcesses?(category: CategoryId): AppRow[] | null;
   /** 结束一个进程组（含其所有子进程）。 */
-  killProcess(row: AppRow): Promise<KillResult>;
+  killProcess(row: AppRow, options?: KillOptions): Promise<KillResult>;
   /** 持久化界面偏好。 */
   getPref(key: string): string | null;
   setPref(key: string, value: string): void;

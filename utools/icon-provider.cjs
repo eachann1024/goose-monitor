@@ -301,7 +301,7 @@ function createIconProvider(options = {}) {
     try {
       while (queue.size) {
         if (platform === "win32") {
-          const batch = [...queue.entries()].slice(0, 16);
+          const batch = [...queue.entries()].slice(0, 6);
           for (const [key] of batch) queue.delete(key);
           const viaWorker = [];
           for (const [key, row] of batch) {

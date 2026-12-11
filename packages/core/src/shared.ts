@@ -1,9 +1,10 @@
 /* 共享纯逻辑：分类定义、格式化、颜色/字形生成、Helper 角色推断。
    这些函数不触碰平台 API，uTools 与浏览器开发 mock 共用。 */
-import type { Category, AppRow, GuiSnapshot } from "./types";
+import type { Category, CategoryId, AppRow, GuiSnapshot } from "./types";
 
 export const QUERY_PREF_KEY = "pk_query";
 export const CATEGORY_PREF_KEY = "pk_category";
+export const CATEGORY_ORDER_PREF_KEY = "pk_category_order";
 export const SELECTION_PREF_KEY = "pk_selected_process";
 export const SORT_KEY_PREF_KEY = "pk_sort_key";
 export const SORT_DIR_PREF_KEY = "pk_sort_dir";
@@ -25,6 +26,71 @@ export function visibleCategories(guiSupported: boolean, networkSupported: boole
     .filter((category) => category.id !== "gui" || guiSupported)
     .filter((category) => category.id !== "net" || networkSupported)
     .map((category, index) => ({ ...category, key: String(index + 1) }));
+}
+
+const DEFAULT_CATEGORY_ORDER: readonly CategoryId[] = ALL_CATEGORIES.map((c) => c.id);
+const VALID_CATEGORY_IDS = new Set<string>(DEFAULT_CATEGORY_ORDER);
+
+/** 规范化完整分类顺序：去重、丢弃未知 id，缺失项按默认顺序补在末尾。 */
+export function normalizeCategoryOrder(rawOrder: readonly string[] | null | undefined): CategoryId[] {
+  const seen = new Set<CategoryId>();
+  const result: CategoryId[] = [];
+  if (Array.isArray(rawOrder)) {
+    for (const id of rawOrder) {
+      if (typeof id === "string" && VALID_CATEGORY_IDS.has(id) && !seen.has(id as CategoryId)) {
+        seen.add(id as CategoryId);
+        result.push(id as CategoryId);
+      }
+    }
+  }
+  for (const id of DEFAULT_CATEGORY_ORDER) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return result;
+}
+
+/** 解析持久化的分类顺序字符串；损坏或非法时回落到默认顺序。 */
+export function parseCategoryOrder(raw: string | null): CategoryId[] {
+  if (!raw) return [...DEFAULT_CATEGORY_ORDER];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return normalizeCategoryOrder(parsed.filter((item): item is string => typeof item === "string"));
+    }
+  } catch { /* corrupt → default */ }
+  return [...DEFAULT_CATEGORY_ORDER];
+}
+
+/** 按保存的完整顺序排列当前可见分类，并重新编号快捷键 1..n。 */
+export function applyCategoryOrder(categories: readonly Category[], order: readonly CategoryId[]): Category[] {
+  const normalized = normalizeCategoryOrder(order);
+  const rank = new Map<CategoryId, number>(normalized.map((id, i) => [id, i]));
+  return [...categories]
+    .sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999))
+    .map((category, index) => ({ ...category, key: String(index + 1) }));
+}
+
+/** 将新的可见分类顺序写回完整顺序，同时保留隐藏分类的相对位置。 */
+export function mergeVisibleCategoryOrder(
+  fullOrder: readonly CategoryId[],
+  visibleOrder: readonly CategoryId[],
+): CategoryId[] {
+  const base = normalizeCategoryOrder(fullOrder);
+  const visibleIds: CategoryId[] = [];
+  const seen = new Set<CategoryId>();
+  for (const id of visibleOrder) {
+    if (VALID_CATEGORY_IDS.has(id) && !seen.has(id)) {
+      seen.add(id);
+      visibleIds.push(id);
+    }
+  }
+  let cursor = 0;
+  return normalizeCategoryOrder(
+    base.map((id) => (seen.has(id) ? visibleIds[cursor++] : id)),
+  );
 }
 
 /** 采集失败返回 null，调用方不得将 unknown 当成“没有窗口”。 */
@@ -148,16 +214,41 @@ export function isProtectedProcessName(name: string | undefined | null): boolean
   return PROTECTED_PROCESS_NAMES.has(base);
 }
 
-export function isProtectedProcess(
-  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
+export type ProcessKillLevel = "normal" | "system" | "forbidden";
+
+/** 第 1 级（绝对禁止）：PID <= 1 或系统关键进程名（含子进程）。 */
+export function isCriticalProcess(
+  row: Pick<AppRow, "pid" | "name" | "allPids" | "helpers"> | null | undefined,
 ): boolean {
   if (!row) return false;
-  if (row.sys || row.systemOwned) return true;
   if (row.pid <= 1) return true;
   if (row.allPids?.some((p) => p <= 1)) return true;
   if (isProtectedProcessName(row.name)) return true;
   if (row.helpers?.some((h) => h.pid <= 1 || isProtectedProcessName(h.name))) return true;
   return false;
+}
+
+/** 第 2 级（系统进程）：属于系统/后台进程但不属于绝对禁止名单，需组合键结束。 */
+export function isSystemProcess(
+  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
+): boolean {
+  if (!row || isCriticalProcess(row)) return false;
+  return Boolean(row.sys || row.systemOwned);
+}
+
+export function getProcessKillLevel(
+  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
+): ProcessKillLevel {
+  if (!row) return "normal";
+  if (isCriticalProcess(row)) return "forbidden";
+  if (row.sys || row.systemOwned) return "system";
+  return "normal";
+}
+
+export function isProtectedProcess(
+  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
+): boolean {
+  return getProcessKillLevel(row) !== "normal";
 }
 
 export type EnterTarget = "list" | "search" | "interactive";

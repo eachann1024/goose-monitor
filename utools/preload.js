@@ -171,9 +171,19 @@ async function rawProcsUnix() {
 // Windows：进程表来自常驻的 PowerShell（见 win-worker.cjs），一次查询拿全路径、父子、内存和
 // 累计 CPU 时间；占用率由相邻两次采样的累计时间之差算出，不再查又慢又容易超时的性能计数器表。
 const winCpu = createCpuTracker(os.cpus().length);
+let winWarmInFlight = null;
 async function rawProcsWin() {
+  if (winWarmInFlight) return winWarmInFlight;
   const { now, list } = parseProcs(await winWorker().request("procs"));
   return winCpu(now, list);
+}
+function warmProcsWin() {
+  if (!IS_WIN || winWarmInFlight) return;
+  winWarmInFlight = (async () => {
+    const { now, list } = parseProcs(await winWorker().request("procs"));
+    return winCpu(now, list);
+  })();
+  winWarmInFlight.catch(() => {}).finally(() => { winWarmInFlight = null; });
 }
 async function rawProcs() {
   try {
@@ -263,7 +273,12 @@ function merge(raw) {
    存的是筛选前的全部行，不含图标（图标另有缓存）。结束进程前会重新核对，旧行不会误杀。 */
 const SNAPSHOT_FILE = path.join(os.tmpdir(), "goose-monitor-last-v1.json");
 const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const PORTS_CACHE_MS = 1500;
 let lastSnapshot = null;
+/** @type {import("../packages/core/src/types").GuiSnapshot | null} */
+let lastGuiSnapshot = null;
+let lastPortsCache = null;
+let collectInFlight = null;
 
 function loadSnapshotFromDisk() {
   try {
@@ -283,7 +298,12 @@ function saveSnapshotToDisk() {
 // 从全部行里取出某个分类要显示的行，并贴上已缓存的图标。
 function rowsForCategory(all, category) {
   let rows = all;
-  if (category === "bg") rows = rows.filter((r) => r.sys);
+  if (category === "bg") {
+    rows = rows.filter((r) => r.sys);
+  } else if (category === "gui" && lastGuiSnapshot && lastGuiSnapshot.status === "supported") {
+    const pidSet = new Set(lastGuiSnapshot.pids);
+    rows = rows.filter((r) => (r.allPids || [r.pid]).some((pid) => pidSet.has(pid)));
+  }
   rows = [...rows].sort(category === "cpu" ? (a, b) => b.cpu - a.cpu : (a, b) => b.mem - a.mem);
   return attachIcons(rows);
 }
@@ -291,26 +311,56 @@ function rowsForCategory(all, category) {
 /** 同步返回上一次快照里该分类的行；没有快照返回 null。 */
 function getCachedProcesses(category) {
   if (!lastSnapshot) lastSnapshot = loadSnapshotFromDisk();
-  return lastSnapshot ? rowsForCategory(lastSnapshot, category) : null;
+  if (!lastSnapshot) return null;
+  if (category === "gui" && (!lastGuiSnapshot || lastGuiSnapshot.status !== "supported")) return null;
+  return rowsForCategory(lastSnapshot, category);
+}
+
+/** 同步返回上一次采集到的可见窗口快照；尚未采集过返回 null。 */
+function getCachedGuiSnapshot() {
+  return lastGuiSnapshot;
+}
+
+function collectPortsCached() {
+  if (lastPortsCache && Date.now() - lastPortsCache.at < PORTS_CACHE_MS) {
+    return Promise.resolve(lastPortsCache.map);
+  }
+  return collectListenPorts()
+    .then((map) => {
+      lastPortsCache = { at: Date.now(), map };
+      return map;
+    })
+    .catch((error) => {
+      console.error("[ProcKill] collectListenPorts failed", error);
+      return lastPortsCache ? lastPortsCache.map : new Map();
+    });
+}
+
+// 合并并发的全量采集请求，避免快速切分类时重复跑 WMI 与 netstat。
+function collectAllRows() {
+  if (!collectInFlight) {
+    collectInFlight = Promise.all([rawProcs(), collectPortsCached()])
+      .then(([raw, portsByPid]) => {
+        const rows = merge(raw);
+        attachListenPorts(rows, portsByPid);
+        lastSnapshot = rows;
+        return rows;
+      })
+      .finally(() => {
+        collectInFlight = null;
+      });
+  }
+  return collectInFlight;
 }
 
 async function listByCategory(category) {
-  const [raw, portsByPid] = await Promise.all([
-    rawProcs(),
-    collectListenPorts().catch((error) => {
-      console.error("[ProcKill] collectListenPorts failed", error);
-      return new Map();
-    }),
-  ]);
-  const rows = merge(raw);
-  attachListenPorts(rows, portsByPid);
-  lastSnapshot = rows;
+  const rows = await collectAllRows();
   return rowsForCategory(rows, category);
 }
 
 // Windows 拉起常驻采集进程要一秒左右：preload 一加载就先采一次，界面来要数据时它已经就绪，
 // 同时也给 CPU 占用率留下一个可比的起点。
-if (IS_WIN) rawProcsWin().catch(() => {});
+warmProcsWin();
 
 let guiCapabilityPromise = null;
 let networkCapabilityPromise = null;
@@ -323,8 +373,10 @@ function capabilityError(error) {
 function getGuiCapability() {
   if (process.platform !== "darwin" && process.platform !== "win32") return Promise.resolve({ status: "unsupported" });
   if (!guiCapabilityPromise) {
-    guiCapabilityPromise = getVisibleWindowPids().then(() => ({ status: "supported" }))
-      .catch((error) => ({ status: "unavailable", error: capabilityError(error) }));
+    guiCapabilityPromise = getVisibleWindowPids().then((pids) => {
+      lastGuiSnapshot = { status: "supported", sampledAt: Date.now(), pids };
+      return { status: "supported" };
+    }).catch((error) => ({ status: "unavailable", error: capabilityError(error) }));
   }
   return guiCapabilityPromise;
 }
@@ -333,7 +385,10 @@ function getGuiCapability() {
 async function getGuiSnapshot() {
   try {
     const pids = await getVisibleWindowPids();
-    return { status: "supported", sampledAt: Date.now(), pids };
+    /** @type {import("../packages/core/src/types").GuiSnapshot} */
+    const snapshot = { status: "supported", sampledAt: Date.now(), pids };
+    lastGuiSnapshot = snapshot;
+    return snapshot;
   } catch (error) {
     return { status: "error", sampledAt: Date.now(), pids: [], error: capabilityError(error) };
   }
@@ -374,18 +429,30 @@ async function getNetworkSnapshot() {
 
 function redactCommandLine(cmd) {
   if (!cmd || typeof cmd !== "string") return "";
-  return cmd
-    // URL 里的 user:pass@
-    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g, "$1***$3")
-    // Authorization: Bearer <token> / Basic <token>
-    .replace(/(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"']+)/gi, "$1***")
-    .replace(/(authorization\s*[:=]\s*)([^\s"']+)/gi, "$1***")
-    // --password=xxx / --token=xxx / --secret=xxx / api_key=xxx / apikey=xxx / key=xxx
-    .replace(/((?:--?)?(?:[a-z0-9_-]*?(?:password|passwd|pwd|token|secret|apikey|api_key|api-key|access_key|private_key)|key)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1***")
-    // --password xxx / --token xxx / --secret xxx / --apikey xxx
-    .replace(/(--(?:[a-z0-9_-]*?(?:password|passwd|pwd|token|secret|apikey|api-key))\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1***")
-    // -p<xxx>（如 mysql -psecret）
-    .replace(/(^|\s)(-p)([^\s"']+)/g, "$1$2***");
+  let out = cmd;
+  // URL 里的 user:pass@（跳过不含 :// 的命令，并锚定 scheme 起点避免长 base64 参数二次方回溯）
+  if (out.includes("://")) {
+    out = out.replace(/(^|[\s"'=([,])([a-zA-Z][a-zA-Z0-9+.-]{0,30}:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g, "$1$2***$4");
+  }
+  // Authorization: Bearer <token> / Basic <token>
+  if (/authorization/i.test(out)) {
+    out = out
+      .replace(/(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"']+)/gi, "$1***")
+      .replace(/(authorization\s*[:=]\s*)([^\s"']+)/gi, "$1***");
+  }
+  // --password=xxx / --token=xxx / --secret=xxx / api_key=xxx / apikey=xxx / key=xxx
+  if (out.includes("=")) {
+    out = out.replace(/(^|[\s&;,?"'(=:{.])((?:--?)?(?:[a-z0-9_-]*?(?:password|passwd|pwd|token|secret|apikey|api_key|api-key|access_key|private_key)|key)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1$2***");
+  }
+  // --password xxx / --token xxx / --secret xxx / --apikey xxx
+  if (out.includes("--")) {
+    out = out.replace(/(^|[\s"'=])(--[a-z0-9_-]*?(?:password|passwd|pwd|token|secret|apikey|api-key)\s+)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, "$1$2***");
+  }
+  // -p<xxx>（如 mysql -psecret）
+  if (out.includes("-p")) {
+    out = out.replace(/(^|\s)(-p)([^\s"']+)/g, "$1$2***");
+  }
+  return out;
 }
 
 const CRITICAL_PROCESS_NAMES = new Set([
@@ -462,7 +529,7 @@ function descendantsUnix(rootPids, raw) {
   return [...result];
 }
 
-async function killProcess(id, snapshotToken, pids) {
+async function killProcess(id, snapshotToken, pids, options) {
   if (typeof id !== "string" || !id || typeof snapshotToken !== "string" || !snapshotToken || !Array.isArray(pids)) {
     return { ok: false, killed: [], error: "无效的进程参数" };
   }
@@ -484,11 +551,10 @@ async function killProcess(id, snapshotToken, pids) {
     ancestor = byPid.get(ancestor)?.ppid;
   }
 
-  // 系统进程与常见关键进程直接拒绝，防止误杀导致系统崩溃。
+  const allowSystem = Boolean(options && options.allowSystem === true);
+  // 第 1 级关键进程无论如何拒绝；第 2 级系统进程仅在调用方明确允许时放行。
   if (current) {
     const hasCriticalMember =
-      Boolean(current.sys) ||
-      Boolean(current.systemOwned) ||
       current.pid <= 1 ||
       isCriticalProcessName(current.name) ||
       current.allPids.some((p) => {
@@ -498,6 +564,10 @@ async function killProcess(id, snapshotToken, pids) {
       });
     if (hasCriticalMember) {
       return { ok: false, killed: [], error: "受保护的系统关键进程，禁止结束" };
+    }
+    const isSystemGroup = Boolean(current.sys) || Boolean(current.systemOwned);
+    if (isSystemGroup && !allowSystem) {
+      return { ok: false, killed: [], error: "系统进程需用组合键结束" };
     }
   }
 
@@ -597,11 +667,12 @@ window.gooseMonitor = {
   getArch: () => process.arch,
   getGuiCapability,
   getGuiSnapshot,
+  getCachedGuiSnapshot,
   getNetworkCapability,
   getNetworkSnapshot,
   listProcesses: (category) => Promise.resolve(listByCategory(category)),
   getCachedProcesses,
-  killProcess: (id, snapshotToken, pids) => killProcess(id, snapshotToken, pids),
+  killProcess: (id, snapshotToken, pids, options) => killProcess(id, snapshotToken, pids, options),
 };
 
 /* ============================================================
@@ -718,7 +789,7 @@ window.gooseMonitor = {
     utools.onPluginEnter((entry) => {
       window.__prockillHostInactive = false;
       // 常驻采集进程闲置会退出，进入时先拉起来，不等界面第一次请求。
-      if (IS_WIN) rawProcsWin().catch(() => {});
+      warmProcsWin();
       syncAttachedChrome(readAttachedWindow());
       // 必须在 setSubInput 前读取；部分宿主会在安装回调时先发送空文本。
       let savedQuery = "";

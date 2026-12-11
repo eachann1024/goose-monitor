@@ -4,7 +4,7 @@
   "description": "高密度进程管理器。归并应用子进程，支持 uTools 搜索、键盘导航、可见窗口与真实网络速率视图。匿名统计使用人数和报错（需你同意，不含任何账号和内容），发往 feedback-api.cooool.top，可在设置中关闭。隐私政策：https://goose.cooool.top/privacy/",
   "author": "鹅的监控",
   "homepage": "https://github.com/eachann1024/goose-monitor",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "logo": "logo.png",
   "main": "index.html",
   "preload": "preload.js",
