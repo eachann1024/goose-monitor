@@ -220,7 +220,6 @@ class ProcKillApp {
   // 是否运行在 uTools 环境（用于叠加 uTools 专属视觉）
   private get isUtools(): boolean { return this.bridge.name === "utools"; }
   private get usesEmbeddedSearch(): boolean { return usesEmbeddedSearch(this.bridge.name); }
-  private hostSubInputFocused = false;
 
   // 列表行复用表（当前挂载在列表中的行 + 切换分类时暂存的离屏行）
   private rows = new Map<string, RowRefs>();
@@ -231,7 +230,6 @@ class ProcKillApp {
   constructor(root: HTMLElement, bridge: PlatformBridge) {
     this.root = root;
     this.bridge = bridge;
-    this.hostSubInputFocused = this.isUtools;
     // uTools 插件窗口高度由宿主动态决定，height:100% 链可能塌缩导致列表滚不动；
     // 打上标记后 CSS 改用 100vh 固定视口高度，确保滚动区能正确收敛并响应滚轮。
     if (this.bridge.name === "utools") document.body.classList.add("utools");
@@ -859,10 +857,8 @@ class ProcKillApp {
       } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
         const isListControl = !!target.closest(".pk-list-head button, [data-row-action='expand']");
         const allowNav = plainKey && (key === "ArrowUp" || key === "ArrowDown") && (hostSearchList || isListControl);
-        const allowExpand = plainKey && isHostExpandListKey(key) && (
-          isListControl ||
-          (this.isUtools && s.query.length === 0 && !target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']"))
-        );
+        const allowHostExpand = this.isUtools && isHostExpandListKey(key) && !target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']");
+        const allowExpand = plainKey && ((isListControl && isHostExpandListKey(key)) || allowHostExpand);
         if (!allowNav && !allowExpand) return;
       }
       // ⌘/Ctrl + 1–5 切换固定分类。
@@ -879,13 +875,8 @@ class ProcKillApp {
         // 故把焦点交还给 uTools 子输入框（subInputSelect = 聚焦并选中已有内容）。
         if (this.isUtools) {
           const u = (window as any).utools;
-          if (typeof u?.subInputSelect === "function") {
-            u.subInputSelect();
-            this.hostSubInputFocused = true;
-          } else if (typeof u?.subInputFocus === "function") {
-            u.subInputFocus();
-            this.hostSubInputFocused = true;
-          }
+          if (typeof u?.subInputSelect === "function") u.subInputSelect();
+          else if (typeof u?.subInputFocus === "function") u.subInputFocus();
           return;
         }
         this.setSearch(s.query, true);
@@ -899,12 +890,6 @@ class ProcKillApp {
         e.preventDefault();
         this.moveSel(-1);
       } else if ((key === "ArrowRight" || key === "ArrowLeft") && plainKey) {
-        const fromHostInput =
-          this.isUtools &&
-          this.hostSubInputFocused &&
-          document.activeElement !== this.scroll &&
-          !target?.closest(".pk-list-head button, [data-row-action='expand']");
-        if (fromHostInput && s.query.length > 0) return;
         e.preventDefault();
         this.setExpanded(this.selApp, key === "ArrowRight");
       } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
@@ -930,7 +915,6 @@ class ProcKillApp {
     const w = window as any;
     // 进入插件：先按 uTools 当前主题校准（auto 模式），再带词进入。
     w.__prockillEnter = (keyword: string) => {
-      this.hostSubInputFocused = true;
       this.syncAutoTheme();
       this.blurPluginChrome();
       this.trackOpen();
@@ -945,7 +929,6 @@ class ProcKillApp {
     // uTools 顶部子输入框实时驱动过滤（text 可能为空 → 清空过滤）。
     w.__prockillSubInput = (text: string) => {
       const q = typeof text === "string" ? text : "";
-      this.hostSubInputFocused = true;
       this.blurPluginChrome();
       this.setQuery(q);
       this.update();
@@ -960,10 +943,9 @@ class ProcKillApp {
       if (this.consentModal && !this.consentModal.backdrop.hidden) return;
       this.moveSel(delta < 0 ? -1 : 1);
     };
-    // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中；空查询时左右键展开/收起。
+    // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中；到达边缘转发的左右键展开/收起。
     w.__prockillHostKey = (key: string) => {
-      this.hostSubInputFocused = true;
-      const canExpand = this.s.query.length === 0 && isHostExpandListKey(key);
+      const canExpand = isHostExpandListKey(key);
       if (!isHostSearchListKey(key) && !canExpand) return;
       if (this.s.page !== "list") return;
       if (this.consentModal && !this.consentModal.backdrop.hidden) return;
@@ -979,6 +961,9 @@ class ProcKillApp {
 
   private moveSel(direction: -1 | 1): void {
     if (this.s.page !== "list") return;
+    const activeCaret =
+      document.activeElement instanceof HTMLElement &&
+      !!document.activeElement.closest("[data-row-action='expand']");
     const v = this.visible;
     const current = this.s.selectedKey
       ? v.findIndex((row) => processSelectionKey(row) === this.s.selectedKey)
@@ -988,6 +973,14 @@ class ProcKillApp {
     this.selectionFallbackIndex = Math.max(0, next);
     this.pendingScrollDirection = direction;
     this.update();
+    if (activeCaret && next >= 0 && next !== current) {
+      const nextRef = this.rows.get(v[next].id);
+      if (nextRef && !nextRef.caret.disabled) {
+        nextRef.caret.focus({ preventScroll: true });
+      } else {
+        this.scroll?.focus({ preventScroll: true });
+      }
+    }
   }
 
   // ============================================================
@@ -998,9 +991,6 @@ class ProcKillApp {
       className: "win",
       attrs: { "data-theme": this.s.theme },
     });
-    this.win.addEventListener("pointerdown", () => {
-      this.hostSubInputFocused = false;
-    }, true);
 
     this.win.appendChild(this.buildHeader());
     this.win.appendChild(this.buildMain());
@@ -1358,9 +1348,6 @@ class ProcKillApp {
       className: "scroll",
       attrs: { id: "pk-scroll", role: "listbox", tabindex: "0", "aria-label": "进程列表，使用上下方向键移动选择，左右方向键展开或收起子进程，Tab 切换分组" },
       style: { flex: "1 1 auto", minHeight: "0", overflowY: "auto" },
-    });
-    this.scroll.addEventListener("focus", () => {
-      this.hostSubInputFocused = false;
     });
     // 加载骨架（Tab 切换 / 首屏）与文案空态（无数据 / 错误）
     this.skeletonEl = this.buildSkeleton();
