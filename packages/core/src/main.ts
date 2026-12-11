@@ -739,6 +739,7 @@ class ProcKillApp {
     const index = this.categories.findIndex((category) => category.id === this.s.cat);
     const next = cycleCategoryIndex(index, direction, this.categories.length);
     this.setCat(this.categories[next].id);
+    this.safeCaretNav = false;
     this.scroll?.focus({ preventScroll: true });
   }
 
@@ -843,6 +844,7 @@ class ProcKillApp {
       // 搜索框保留普通输入/左右键（有文字时），空查询时将左右键交给列表；回车只做搜索确认，绝不触发结束。
       const target = e.target instanceof HTMLElement ? e.target : null;
       const hostSearchList = this.isUtools && isHostSearchListKey(e.key);
+      const hostForwarded = this.isUtools && !document.hasFocus();
       const plainKey = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
       if (target === this.searchInput) {
         if (key === "Enter") {
@@ -861,7 +863,7 @@ class ProcKillApp {
       } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
         const isListControl = !!target.closest(".pk-list-head button, [data-row-action='expand']");
         const allowNav = plainKey && (key === "ArrowUp" || key === "ArrowDown") && (hostSearchList || isListControl);
-        const allowHostExpand = this.isUtools && isHostExpandListKey(key) && !target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']");
+        const allowHostExpand = this.isUtools && isHostExpandListKey(key) && !target.closest(hostForwarded ? "input, textarea, select, [contenteditable]:not([contenteditable='false'])" : "input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']");
         const allowExpand = plainKey && ((isListControl && isHostExpandListKey(key)) || allowHostExpand);
         if (!allowNav && !allowExpand) return;
       }
@@ -869,7 +871,11 @@ class ProcKillApp {
       if (mod && e.key >= "1" && e.key <= String(this.categories.length)) {
         e.preventDefault();
         const c = this.categories[+e.key - 1];
-        if (c) this.setCat(c.id);
+        if (c) {
+          this.setCat(c.id);
+          this.safeCaretNav = false;
+          this.scroll?.focus({ preventScroll: true });
+        }
         return;
       }
       // ⌘F / Ctrl+F / "/" 搜索
@@ -878,6 +884,7 @@ class ProcKillApp {
         // uTools 环境：内嵌搜索栏已隐藏、搜索由宿主子输入框接管，
         // 故把焦点交还给 uTools 子输入框（subInputSelect = 聚焦并选中已有内容）。
         if (this.isUtools) {
+          this.blurPluginChrome();
           const u = (window as any).utools;
           if (typeof u?.subInputSelect === "function") u.subInputSelect();
           else if (typeof u?.subInputFocus === "function") u.subInputFocus();
@@ -895,6 +902,7 @@ class ProcKillApp {
         this.moveSel(-1);
       } else if ((key === "ArrowRight" || key === "ArrowLeft") && plainKey) {
         e.preventDefault();
+        e.stopPropagation();
         this.setExpanded(this.selApp, key === "ArrowRight");
       } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
         if (this.safeCaretNav) {
@@ -1339,6 +1347,7 @@ class ProcKillApp {
         return;
       }
       this.setCat(id);
+      this.safeCaretNav = false;
     });
   }
 
@@ -1551,6 +1560,7 @@ class ProcKillApp {
     event.preventDefault();
     const category = this.categories[next];
     this.setCat(category.id);
+    this.safeCaretNav = false;
     window.setTimeout(() => this.categoryBtns[category.id]?.btn.focus(), 0);
   }
 
@@ -1736,8 +1746,9 @@ class ProcKillApp {
     const app =
       rows.find((row) => encodeURIComponent(processSelectionKey(row)) === snapshot.key) ??
       (snapshot.appId ? rows.find((row) => row.id === snapshot.appId) : undefined);
+    const selected = this.selApp;
     const ref = app ? this.rows.get(app.id) : undefined;
-    if (ref && !ref.caret.disabled) {
+    if (app && selected && app.id === selected.id && ref && !ref.caret.disabled) {
       this.safeCaretNav = false;
       if (document.activeElement !== ref.caret) ref.caret.focus({ preventScroll: true });
       return;
