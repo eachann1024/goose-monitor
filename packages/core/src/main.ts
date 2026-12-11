@@ -184,8 +184,6 @@ class ProcKillApp {
   // 轮询刷新不置位 → 不会在用户下滑时把列表强行拉回顶部。
   private pendingScrollDirection: -1 | 1 | null = null;
   private pendingExpandScrollId: string | null = null;
-  private lastPointerX = NaN;
-  private lastPointerY = NaN;
   private selectionFallbackIndex = 0;
   private loadSeq = 0;
   // 刚 kill 掉的进程组 id → 遮罩到期时间（performance.now ms）。
@@ -598,10 +596,10 @@ class ProcKillApp {
   }
 
   private setExpanded(app: AppRow | null, open: boolean): void {
-    if (!app || !app.helpers.length) return;
+    if (!app) return;
     const expanded = this.s.expanded;
     if (open) {
-      if (expanded.has(app.id)) return;
+      if (!app.helpers.length || expanded.has(app.id)) return;
       expanded.add(app.id);
       this.pendingExpandScrollId = app.id;
       this.update();
@@ -609,7 +607,7 @@ class ProcKillApp {
     }
     if (!expanded.has(app.id)) return;
     expanded.delete(app.id);
-    this.pendingExpandScrollId = null;
+    if (this.pendingExpandScrollId === app.id) this.pendingExpandScrollId = null;
     this.update();
     const ref = this.rows.get(app.id);
     if (ref) {
@@ -841,6 +839,7 @@ class ProcKillApp {
       // 搜索框保留普通输入/左右键（有文字时），空查询时将左右键交给列表；回车只做搜索确认，绝不触发结束。
       const target = e.target instanceof HTMLElement ? e.target : null;
       const hostSearchList = this.isUtools && isHostSearchListKey(e.key);
+      const plainKey = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
       if (target === this.searchInput) {
         if (key === "Enter") {
           e.preventDefault();
@@ -856,11 +855,13 @@ class ProcKillApp {
         }
         if (action === "native") return;
       } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
-        // 上下键与空查询左右键：宿主转发时即使残留按钮焦点也要改选中或展开/收起；不抢输入框与已聚焦分类 Tab。回车不误触设置等控件。
-        const allowHostNav = hostSearchList && (key === "ArrowUp" || key === "ArrowDown");
-        const allowHostExpand = this.isUtools && s.query.length === 0 && isHostExpandListKey(key) &&
-          !target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']");
-        if (!allowHostNav && !allowHostExpand) return;
+        const isListControl = !!target.closest(".pk-list-head button, .pk-cat-tab, [data-row-action='expand']");
+        const allowNav = plainKey && (key === "ArrowUp" || key === "ArrowDown") && (hostSearchList || isListControl);
+        const allowExpand = plainKey && isHostExpandListKey(key) && (
+          isListControl ||
+          (this.isUtools && s.query.length === 0 && !target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']"))
+        );
+        if (!allowNav && !allowExpand) return;
       }
       // ⌘/Ctrl + 1–5 切换固定分类。
       if (mod && e.key >= "1" && e.key <= String(this.categories.length)) {
@@ -890,11 +891,13 @@ class ProcKillApp {
       } else if (key === "ArrowUp") {
         e.preventDefault();
         this.moveSel(-1);
-      } else if (key === "ArrowRight") {
+      } else if (key === "ArrowRight" && plainKey) {
         e.preventDefault();
+        e.stopPropagation();
         this.setExpanded(this.selApp, true);
-      } else if (key === "ArrowLeft") {
+      } else if (key === "ArrowLeft" && plainKey) {
         e.preventDefault();
+        e.stopPropagation();
         this.setExpanded(this.selApp, false);
       } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
         e.preventDefault();
@@ -965,6 +968,10 @@ class ProcKillApp {
 
   private moveSel(direction: -1 | 1): void {
     if (this.s.page !== "list") return;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (active?.closest(".pk-list-head button, .pk-cat-tab")) {
+      this.scroll?.focus({ preventScroll: true });
+    }
     const v = this.visible;
     const current = this.s.selectedKey
       ? v.findIndex((row) => processSelectionKey(row) === this.s.selectedKey)
@@ -1309,7 +1316,6 @@ class ProcKillApp {
         return;
       }
       this.setCat(id);
-      this.scroll?.focus({ preventScroll: true });
     });
   }
 
@@ -1342,17 +1348,6 @@ class ProcKillApp {
       className: "scroll",
       attrs: { id: "pk-scroll", role: "listbox", tabindex: "0", "aria-label": "进程列表，使用上下方向键移动选择，左右方向键展开或收起子进程，Tab 切换分组" },
       style: { flex: "1 1 auto", minHeight: "0", overflowY: "auto" },
-    });
-    this.scroll.addEventListener("pointermove", (e) => {
-      if (e.pointerType === "touch") return;
-      if (this.s.page !== "list") return;
-      if (this.cancelTabDrag || (this.consentModal && !this.consentModal.backdrop.hidden)) return;
-      if (!Number.isNaN(this.lastPointerX) && Math.abs(e.clientX - this.lastPointerX) <= 1 && Math.abs(e.clientY - this.lastPointerY) <= 1) return;
-      this.lastPointerX = e.clientX;
-      this.lastPointerY = e.clientY;
-      const group = (e.target instanceof Element ? e.target : null)?.closest<HTMLElement>(".pk-app-group");
-      const appId = group?.getAttribute("data-app-id");
-      if (appId) this.selectByHover(appId);
     });
     // 加载骨架（Tab 切换 / 首屏）与文案空态（无数据 / 错误）
     this.skeletonEl = this.buildSkeleton();
@@ -1417,7 +1412,6 @@ class ProcKillApp {
           this.setSortKey(key);
         }
         this.update();
-        this.scroll?.focus({ preventScroll: true });
       } },
       children: [document.createTextNode(label), arrow],
     });
@@ -1471,8 +1465,8 @@ class ProcKillApp {
     if (this.closeHintText.textContent !== labelText) this.closeHintText.textContent = labelText;
     const tip = isForbidden
       ? "受保护的系统关键进程，禁止结束"
-      : isSystem
-        ? "结束当前选中系统进程"
+      : sel
+        ? (isSystem ? `结束系统进程「${sel.name}」` : `关闭应用「${sel.name}」`)
         : "结束当前选中应用";
     this.closeHint.title = tip;
     this.closeHint.setAttribute("aria-label", tip);
@@ -1843,27 +1837,6 @@ class ProcKillApp {
     ref.row.toggleAttribute("data-sel", selected);
     ref.wrap.toggleAttribute("data-sel", selected);
     ref.row.setAttribute("aria-selected", String(selected));
-  }
-
-  // 鼠标 hover 轻量同步选中：不抢焦点、不触发滚动、不跑全表 update()。
-  private selectByHover(id: string): void {
-    if (this.s.page !== "list") return;
-    const v = this.visible;
-    const index = v.findIndex((a) => a.id === id);
-    if (index < 0) return;
-    const app = v[index];
-    const nextKey = processSelectionKey(app);
-    if (nextKey === this.s.selectedKey) return;
-
-    for (const ref of this.rows.values()) {
-      if (ref.selected) this.applyRowSelection(ref, false);
-    }
-    this.selectionFallbackIndex = index;
-    this.setSelectedKey(nextKey);
-    const nextRef = this.rows.get(app.id);
-    if (nextRef) this.applyRowSelection(nextRef, true);
-    this.scroll.setAttribute("aria-activedescendant", `pk-row-${this.domId(app.id)}`);
-    this.updateHeader();
   }
 
   private fillMetricCells(
