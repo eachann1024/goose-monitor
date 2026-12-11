@@ -140,6 +140,8 @@ html.utools-attached [data-theme="light"] {
   --bg-app: #f4f4f4;
   --bg-sidebar: #f4f4f4;
   --bg-panel: #f4f4f4;
+  --bg-row-hover: #eaeaea;
+  --bg-row-sel: #e0e0e0;
 }
 
 .t-title { font: var(--t-title); color: var(--fg-1); }

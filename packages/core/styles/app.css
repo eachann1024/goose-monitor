@@ -183,9 +183,12 @@ input::placeholder { color: var(--fg-3); opacity: 1; }
   overflow: hidden;
 }
 .pk-skeleton-row { border-radius: 10px; }
-/* 未选中 hover：行内圆角轻底（弱于 selected） */
-.pk-process-row:hover {
-  background: var(--bg-row-hover) !important;
+/* 未选中 hover：整组卡片统一圆角轻底（弱于 selected），展开的子进程透明继承 */
+.pk-app-group:hover:not([data-sel]) {
+  background: var(--bg-row-hover);
+}
+.pk-app-group:hover:not([data-sel]) .pk-helper-row {
+  background: transparent !important;
 }
 /* 选中画在整组上，展开的子进程跟在同一个圆角里；不再用贴边左线。 */
 .pk-process-row[data-sel],
@@ -198,6 +201,9 @@ input::placeholder { color: var(--fg-3); opacity: 1; }
 }
 .pk-app-group[data-sel] .pk-helper-row {
   background: transparent !important;
+}
+.pk-helper-row {
+  cursor: pointer;
 }
 /* Helper 子进程行背景 —— 深主题轻微压暗，浅主题轻微加灰 */
 [data-theme="dark"] { --bg-helper-row: rgba(0, 0, 0, 0.12); }
