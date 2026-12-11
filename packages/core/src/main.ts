@@ -166,7 +166,7 @@ function setHighlightedText(el: HTMLElement, text: string, query: string, queryC
 }
 
 type RowFocusAction = "expand";
-interface RowFocusSnapshot { key: string; action: RowFocusAction }
+interface RowFocusSnapshot { key: string; appId: string | null; action: RowFocusAction }
 
 class ProcKillApp {
   private bridge: PlatformBridge;
@@ -1727,17 +1727,22 @@ class ProcKillApp {
     const key = row?.getAttribute("data-selection-key");
     const action = actionEl?.getAttribute("data-row-action");
     if (!key || action !== "expand") return null;
-    return { key, action };
+    const appId = row?.closest<HTMLElement>(".pk-app-group")?.getAttribute("data-app-id") ?? null;
+    return { key, appId, action };
   }
 
   private restoreRowFocus(snapshot: RowFocusSnapshot | null, rows: AppRow[]): void {
     if (!snapshot) return;
-    const app = rows.find((row) => encodeURIComponent(processSelectionKey(row)) === snapshot.key);
+    const app =
+      rows.find((row) => encodeURIComponent(processSelectionKey(row)) === snapshot.key) ??
+      (snapshot.appId ? rows.find((row) => row.id === snapshot.appId) : undefined);
     const ref = app ? this.rows.get(app.id) : undefined;
     if (ref && !ref.caret.disabled) {
+      this.safeCaretNav = false;
       if (document.activeElement !== ref.caret) ref.caret.focus({ preventScroll: true });
       return;
     }
+    this.safeCaretNav = true;
     if (document.activeElement !== this.scroll) this.scroll.focus({ preventScroll: true });
   }
 
