@@ -263,6 +263,12 @@ export function isHostSearchListKey(key: string): boolean {
   return normalized === "Enter" || normalized === "ArrowUp" || normalized === "ArrowDown";
 }
 
+/** 宿主子输入框空查询时转给插件的展开/收起键：左右方向键。 */
+export function isHostExpandListKey(key: string): boolean {
+  const normalized = normalizeListKey(key);
+  return normalized === "ArrowLeft" || normalized === "ArrowRight";
+}
+
 /** 回车结束目标：当前选中，否则第一条可见行。 */
 export function resolveKillTarget<T>(selected: T | null | undefined, visible: readonly T[]): T | null {
   return selected ?? visible[0] ?? null;
@@ -303,13 +309,14 @@ export function isInteractiveKeyboardTag(tagName: string, contentEditable = fals
   return ["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"].includes(tagName.toUpperCase());
 }
 
-export type SearchInputKeyAction = "native" | "clear" | "navigate";
+export type SearchInputKeyAction = "native" | "clear" | "navigate" | "expand";
 
-/** 搜索框仅把 Esc 与上下键交给列表，其余输入和光标键保持原生。 */
-export function searchInputKeyAction(key: string): SearchInputKeyAction {
+/** 搜索框把 Esc、上下键及空查询时的左右键交给列表，其余输入和光标键保持原生。 */
+export function searchInputKeyAction(key: string, isEmpty = false): SearchInputKeyAction {
   const normalized = normalizeListKey(key);
   if (normalized === "Escape") return "clear";
   if (normalized === "ArrowDown" || normalized === "ArrowUp") return "navigate";
+  if (isEmpty && (normalized === "ArrowLeft" || normalized === "ArrowRight")) return "expand";
   return "native";
 }
 

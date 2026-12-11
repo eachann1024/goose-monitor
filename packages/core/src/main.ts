@@ -41,6 +41,7 @@ import {
   shouldTriggerKill,
   normalizeListKey,
   isHostSearchListKey,
+  isHostExpandListKey,
   resolveKillTarget,
   hostEnterShouldKill,
   centeredSelectionScroll,
@@ -182,6 +183,9 @@ class ProcKillApp {
   // 仅在用户主动改变选中项（键盘上下导航）时置 true，updateList 据此把选中项滚入视野一次。
   // 轮询刷新不置位 → 不会在用户下滑时把列表强行拉回顶部。
   private pendingScrollDirection: -1 | 1 | null = null;
+  private pendingExpandScrollId: string | null = null;
+  private lastPointerX = NaN;
+  private lastPointerY = NaN;
   private selectionFallbackIndex = 0;
   private loadSeq = 0;
   // 刚 kill 掉的进程组 id → 遮罩到期时间（performance.now ms）。
@@ -590,9 +594,31 @@ class ProcKillApp {
 
   private toggleExpand(app: AppRow | null): void {
     if (!app || !app.helpers.length) return;
-    const n = this.s.expanded;
-    n.has(app.id) ? n.delete(app.id) : n.add(app.id);
+    this.setExpanded(app, !this.s.expanded.has(app.id));
+  }
+
+  private setExpanded(app: AppRow | null, open: boolean): void {
+    if (!app || !app.helpers.length) return;
+    const expanded = this.s.expanded;
+    if (open) {
+      if (expanded.has(app.id)) return;
+      expanded.add(app.id);
+      this.pendingExpandScrollId = app.id;
+      this.update();
+      return;
+    }
+    if (!expanded.has(app.id)) return;
+    expanded.delete(app.id);
+    this.pendingExpandScrollId = null;
     this.update();
+    const ref = this.rows.get(app.id);
+    if (ref) {
+      const rRect = ref.row.getBoundingClientRect();
+      const cRect = this.scroll.getBoundingClientRect();
+      if (rRect.top < cRect.top) {
+        this.scroll.scrollTop += rRect.top - cRect.top;
+      }
+    }
   }
 
   private layoutKeyFor(cat: CategoryId): string {
@@ -772,6 +798,7 @@ class ProcKillApp {
 
   private installKeys(): void {
     window.addEventListener("keydown", (e) => {
+      if (e.isComposing || (e as KeyboardEvent & { keyCode?: number }).keyCode === 229) return;
       const mod = isModKey(e);
       const s = this.s;
       const key = normalizeListKey(e.key);
@@ -811,7 +838,7 @@ class ProcKillApp {
         this.cycleCategory(e.shiftKey ? -1 : 1);
         return;
       }
-      // 搜索框保留普通输入/左右键，只把 Esc 与上下键交给结果列表；回车只做搜索确认，绝不触发结束。
+      // 搜索框保留普通输入/左右键（有文字时），空查询时将左右键交给列表；回车只做搜索确认，绝不触发结束。
       const target = e.target instanceof HTMLElement ? e.target : null;
       const hostSearchList = this.isUtools && isHostSearchListKey(e.key);
       if (target === this.searchInput) {
@@ -820,7 +847,7 @@ class ProcKillApp {
           this.update();
           return;
         }
-        const action = searchInputKeyAction(e.key);
+        const action = searchInputKeyAction(e.key, this.searchInput.value.length === 0);
         if (action === "clear") {
           e.preventDefault();
           this.setQuery("");
@@ -829,8 +856,11 @@ class ProcKillApp {
         }
         if (action === "native") return;
       } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
-        // 上下键：宿主转发时即使残留按钮焦点也要改选中。回车不误触设置等控件。
-        if (!(hostSearchList && (key === "ArrowUp" || key === "ArrowDown"))) return;
+        // 上下键与空查询左右键：宿主转发时即使残留按钮焦点也要改选中或展开/收起；不抢输入框与已聚焦分类 Tab。回车不误触设置等控件。
+        const allowHostNav = hostSearchList && (key === "ArrowUp" || key === "ArrowDown");
+        const allowHostExpand = this.isUtools && s.query.length === 0 && isHostExpandListKey(key) &&
+          !target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']");
+        if (!allowHostNav && !allowHostExpand) return;
       }
       // ⌘/Ctrl + 1–5 切换固定分类。
       if (mod && e.key >= "1" && e.key <= String(this.categories.length)) {
@@ -862,12 +892,10 @@ class ProcKillApp {
         this.moveSel(-1);
       } else if (key === "ArrowRight") {
         e.preventDefault();
-        const a = this.selApp;
-        if (a && a.helpers.length && !s.expanded.has(a.id)) this.toggleExpand(a);
+        this.setExpanded(this.selApp, true);
       } else if (key === "ArrowLeft") {
         e.preventDefault();
-        const a = this.selApp;
-        if (a && s.expanded.has(a.id)) this.toggleExpand(a);
+        this.setExpanded(this.selApp, false);
       } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
         e.preventDefault();
         this.tryKill(resolveKillTarget(this.selApp, v), mod);
@@ -919,9 +947,10 @@ class ProcKillApp {
       if (this.consentModal && !this.consentModal.backdrop.hidden) return;
       this.moveSel(delta < 0 ? -1 : 1);
     };
-    // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中。
+    // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中；空查询时左右键展开/收起。
     w.__prockillHostKey = (key: string) => {
-      if (!isHostSearchListKey(key)) return;
+      const canExpand = this.s.query.length === 0 && isHostExpandListKey(key);
+      if (!isHostSearchListKey(key) && !canExpand) return;
       if (this.s.page !== "list") return;
       if (this.consentModal && !this.consentModal.backdrop.hidden) return;
       const normalized = normalizeListKey(key);
@@ -929,6 +958,8 @@ class ProcKillApp {
         this.update();
       } else if (normalized === "ArrowUp") this.moveSel(-1);
       else if (normalized === "ArrowDown") this.moveSel(1);
+      else if (canExpand && normalized === "ArrowRight") this.setExpanded(this.selApp, true);
+      else if (canExpand && normalized === "ArrowLeft") this.setExpanded(this.selApp, false);
     };
   }
 
@@ -1278,6 +1309,7 @@ class ProcKillApp {
         return;
       }
       this.setCat(id);
+      this.scroll?.focus({ preventScroll: true });
     });
   }
 
@@ -1308,8 +1340,19 @@ class ProcKillApp {
     // 列表滚动区（持久）
     this.scroll = h("div", {
       className: "scroll",
-      attrs: { id: "pk-scroll", role: "listbox", tabindex: "0", "aria-label": "进程列表，使用上下方向键移动选择，Tab 切换分组" },
+      attrs: { id: "pk-scroll", role: "listbox", tabindex: "0", "aria-label": "进程列表，使用上下方向键移动选择，左右方向键展开或收起子进程，Tab 切换分组" },
       style: { flex: "1 1 auto", minHeight: "0", overflowY: "auto" },
+    });
+    this.scroll.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "touch") return;
+      if (this.s.page !== "list") return;
+      if (this.cancelTabDrag || (this.consentModal && !this.consentModal.backdrop.hidden)) return;
+      if (!Number.isNaN(this.lastPointerX) && Math.abs(e.clientX - this.lastPointerX) <= 1 && Math.abs(e.clientY - this.lastPointerY) <= 1) return;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      const group = (e.target instanceof Element ? e.target : null)?.closest<HTMLElement>(".pk-app-group");
+      const appId = group?.getAttribute("data-app-id");
+      if (appId) this.selectByHover(appId);
     });
     // 加载骨架（Tab 切换 / 首屏）与文案空态（无数据 / 错误）
     this.skeletonEl = this.buildSkeleton();
@@ -1374,6 +1417,7 @@ class ProcKillApp {
           this.setSortKey(key);
         }
         this.update();
+        this.scroll?.focus({ preventScroll: true });
       } },
       children: [document.createTextNode(label), arrow],
     });
@@ -1498,21 +1542,24 @@ class ProcKillApp {
 
     // 加载中且无数据：骨架屏，不用「加载中」文案
     if (s.loading && v.length === 0) {
+      this.pendingExpandScrollId = null;
       this.showSkeleton();
       this.clearAllRows();
-      this.restoreRowFocus(focusSnapshot, v);
+      this.restoreRowFocus(focusSnapshot);
       return;
     }
     if (s.loadError && v.length === 0) {
+      this.pendingExpandScrollId = null;
       this.showEmpty(s.loadError);
       this.clearAllRows();
-      this.restoreRowFocus(focusSnapshot, v);
+      this.restoreRowFocus(focusSnapshot);
       return;
     }
     if (v.length === 0) {
+      this.pendingExpandScrollId = null;
       this.showEmpty(s.query ? "没有匹配的进程" : "没有进程");
       this.clearAllRows();
-      this.restoreRowFocus(focusSnapshot, v);
+      this.restoreRowFocus(focusSnapshot);
       return;
     }
     this.hideListPlaceholders();
@@ -1559,7 +1606,7 @@ class ProcKillApp {
     }
     if (frag) this.scroll.insertBefore(frag, cursor);
 
-    this.restoreRowFocus(focusSnapshot, v);
+    this.restoreRowFocus(focusSnapshot);
 
     // 方向键选择越过可视中线后才跟随；轮询与鼠标选择不触发居中大跳。
     const direction = this.pendingScrollDirection;
@@ -1578,6 +1625,22 @@ class ProcKillApp {
         rowHeight: rRect.height,
         direction,
       });
+    }
+
+    // 展开子进程后若组底溢出视口底部，温和滚入视野且保证父行不被滚出顶部。
+    const expandId = this.pendingExpandScrollId;
+    this.pendingExpandScrollId = null;
+    if (expandId) {
+      const ref = this.rows.get(expandId);
+      if (ref) {
+        const wrapRect = ref.wrap.getBoundingClientRect();
+        const cRect = this.scroll.getBoundingClientRect();
+        if (wrapRect.bottom > cRect.bottom) {
+          const overflow = wrapRect.bottom - cRect.bottom + 8;
+          const maxScroll = Math.max(0, wrapRect.top - cRect.top);
+          this.scroll.scrollTop += Math.min(overflow, maxScroll);
+        }
+      }
     }
   }
 
@@ -1640,15 +1703,9 @@ class ProcKillApp {
     return { key, action };
   }
 
-  private restoreRowFocus(snapshot: RowFocusSnapshot | null, rows: AppRow[]): void {
+  private restoreRowFocus(snapshot: RowFocusSnapshot | null): void {
     if (!snapshot) return;
-    const app = rows.find((row) => encodeURIComponent(processSelectionKey(row)) === snapshot.key);
-    if (!app) {
-      this.scroll.focus({ preventScroll: true });
-      return;
-    }
-    const ref = this.rows.get(app.id);
-    if (ref && document.activeElement !== ref.caret) ref.caret.focus({ preventScroll: true });
+    if (document.activeElement !== this.scroll) this.scroll.focus({ preventScroll: true });
   }
 
   private rowCellsForLayout(
@@ -1671,16 +1728,19 @@ class ProcKillApp {
   // 新建一行（结构骨架，值由 updateRow 填）。
   private buildRow(a: AppRow): RowRefs {
     const { id } = a;
-    const wrap = h("div", { className: "pk-app-group" });
+    const wrap = h("div", {
+      className: "pk-app-group",
+      attrs: { "data-app-id": a.id },
+    });
 
     const caret = h("button", {
       className: "pk-row-caret",
-      attrs: { type: "button", "data-row-action": "expand", "aria-label": `${a.name} 的子进程`, "aria-expanded": "false" },
+      attrs: { type: "button", tabindex: "-1", "data-row-action": "expand", "aria-label": `${a.name} 的子进程`, "aria-expanded": "false" },
       style: {
         width: "16px", height: "16px", display: "grid", placeItems: "center",
         border: "none", background: "transparent", cursor: "pointer", padding: "0",
       },
-      on: { click: (e) => { e.stopPropagation(); this.selectById(id, false); this.toggleExpand(this.findById(id)); } },
+      on: { click: (e) => { e.stopPropagation(); this.selectById(id, true); this.toggleExpand(this.findById(id)); } },
     });
 
     const iconHolder = h("span", { style: { display: "inline-flex" } });
@@ -1719,7 +1779,9 @@ class ProcKillApp {
       children: this.rowCellsForLayout(caret, nameCol, procWrap, cpuCol, memCol, downloadCol, uploadCol),
     });
 
-    const helperBox = h("div");
+    const helperBox = h("div", {
+      on: { click: () => this.selectById(id) },
+    });
     wrap.appendChild(row);
     wrap.appendChild(helperBox);
 
@@ -1775,6 +1837,35 @@ class ProcKillApp {
     }
   }
 
+  private applyRowSelection(ref: RowRefs, selected: boolean): void {
+    if (ref.selected === selected) return;
+    ref.selected = selected;
+    ref.row.toggleAttribute("data-sel", selected);
+    ref.wrap.toggleAttribute("data-sel", selected);
+    ref.row.setAttribute("aria-selected", String(selected));
+  }
+
+  // 鼠标 hover 轻量同步选中：不抢焦点、不触发滚动、不跑全表 update()。
+  private selectByHover(id: string): void {
+    if (this.s.page !== "list") return;
+    const v = this.visible;
+    const index = v.findIndex((a) => a.id === id);
+    if (index < 0) return;
+    const app = v[index];
+    const nextKey = processSelectionKey(app);
+    if (nextKey === this.s.selectedKey) return;
+
+    for (const ref of this.rows.values()) {
+      if (ref.selected) this.applyRowSelection(ref, false);
+    }
+    this.selectionFallbackIndex = index;
+    this.setSelectedKey(nextKey);
+    const nextRef = this.rows.get(app.id);
+    if (nextRef) this.applyRowSelection(nextRef, true);
+    this.scroll.setAttribute("aria-activedescendant", `pk-row-${this.domId(app.id)}`);
+    this.updateHeader();
+  }
+
   private fillMetricCells(
     ref: RowRefs,
     a: AppRow,
@@ -1804,12 +1895,7 @@ class ProcKillApp {
     metrics: readonly MetricCol[],
     layoutKey: string,
   ): void {
-    if (ref.selected !== selected) {
-      ref.selected = selected;
-      ref.row.toggleAttribute("data-sel", selected);
-      ref.wrap.toggleAttribute("data-sel", selected);
-      ref.row.setAttribute("aria-selected", String(selected));
-    }
+    this.applyRowSelection(ref, selected);
 
     const layoutChanged = this.syncRowLayout(ref, layoutKey);
     const { cat, showPid } = this.s;
