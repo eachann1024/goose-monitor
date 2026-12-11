@@ -31,6 +31,8 @@ export interface FeedbackMessage {
     type: string;
     kind: "image" | "video";
   }[];
+  /** The developer took this reply back; the service sends no text. */
+  recalled?: boolean;
 }
 
 export interface FeedbackConversation {
@@ -723,6 +725,20 @@ export function buildFeedbackPage(onBack: () => void, onSuccess: () => void): Fe
     }
 
     messages.forEach((entry) => {
+      if (entry.recalled) {
+        const note = h("p", {
+          style: { margin: "0", width: "100%", textAlign: "center", color: "var(--fg-3)", font: "var(--t-xs)" },
+          text: "开发者撤回了一条消息",
+        });
+        const wrap = h("div", {
+          className: "pk-feedback-msg-wrap",
+          attrs: { "data-message-id": entry.id },
+          children: [note],
+        });
+        messageNodes.set(entry.id, wrap);
+        log.appendChild(wrap);
+        return;
+      }
       const timeEl = h("time", {
         className: "pk-feedback-time",
         attrs: { dateTime: entry.at },
