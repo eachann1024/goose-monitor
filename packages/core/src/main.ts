@@ -855,7 +855,7 @@ class ProcKillApp {
         }
         if (action === "native") return;
       } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
-        const isListControl = !!target.closest(".pk-list-head button, .pk-cat-tab, [data-row-action='expand']");
+        const isListControl = !!target.closest(".pk-list-head button, [data-row-action='expand']");
         const allowNav = plainKey && (key === "ArrowUp" || key === "ArrowDown") && (hostSearchList || isListControl);
         const allowExpand = plainKey && isHostExpandListKey(key) && (
           isListControl ||
@@ -891,14 +891,14 @@ class ProcKillApp {
       } else if (key === "ArrowUp") {
         e.preventDefault();
         this.moveSel(-1);
-      } else if (key === "ArrowRight" && plainKey) {
+      } else if ((key === "ArrowRight" || key === "ArrowLeft") && plainKey) {
+        const fromHostInput =
+          this.isUtools &&
+          document.activeElement !== this.scroll &&
+          !target?.closest(".pk-list-head button, [data-row-action='expand']");
+        if (fromHostInput && s.query.length > 0) return;
         e.preventDefault();
-        e.stopPropagation();
-        this.setExpanded(this.selApp, true);
-      } else if (key === "ArrowLeft" && plainKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        this.setExpanded(this.selApp, false);
+        this.setExpanded(this.selApp, key === "ArrowRight");
       } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
         e.preventDefault();
         this.tryKill(resolveKillTarget(this.selApp, v), mod);
@@ -968,10 +968,6 @@ class ProcKillApp {
 
   private moveSel(direction: -1 | 1): void {
     if (this.s.page !== "list") return;
-    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    if (active?.closest(".pk-list-head button, .pk-cat-tab")) {
-      this.scroll?.focus({ preventScroll: true });
-    }
     const v = this.visible;
     const current = this.s.selectedKey
       ? v.findIndex((row) => processSelectionKey(row) === this.s.selectedKey)
