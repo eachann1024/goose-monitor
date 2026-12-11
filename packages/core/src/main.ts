@@ -7,21 +7,26 @@
    - 列表用 id→节点 的增量 diff：复用已有行、新增缺失行、移除消失行、
      只移动真正错位的节点。轮询刷新时 DOM 身份不变 → 数值跳动但绝不闪烁。 */
 import "./styles_guard";
+import "../styles/cat-menu.css";
 import { detectBridge, usesEmbeddedSearch, type PlatformBridge } from "./bridge";
-import type { AppRow, Category, CategoryId, NetworkAppUsage } from "./types";
+import type { AppRow, Category, CategoryId, GpuAppUsage, NetworkAppUsage } from "./types";
 import { layoutForCat, metricHdrLabel, type MetricCol } from "./category-layout";
 import {
   visibleCategories,
   CATEGORY_PREF_KEY,
   CATEGORY_ORDER_PREF_KEY,
+  CATEGORY_HIDDEN_PREF_KEY,
   QUERY_PREF_KEY,
   SELECTION_PREF_KEY,
   SORT_KEY_PREF_KEY,
   SORT_DIR_PREF_KEY,
   NET_SORT_KEY_PREF_KEY,
   NET_SORT_DIR_PREF_KEY,
+  GPU_SORT_KEY_PREF_KEY,
+  GPU_SORT_DIR_PREF_KEY,
   fmtMem,
   fmtCpu,
+  fmtGpu,
   fmtRate,
   formatListenPorts,
   isModKey,
@@ -48,6 +53,8 @@ import {
   parseCategoryOrder,
   applyCategoryOrder,
   mergeVisibleCategoryOrder,
+  parseHiddenCategories,
+  serializeHiddenCategories,
   getProcessKillLevel,
   PRIVACY_POLICY_URL,
   type ProcessSortKey,
@@ -84,11 +91,12 @@ import {
   track,
 } from "./telemetry";
 
-type TelemetryView = "process" | "window" | "network";
+type TelemetryView = "process" | "window" | "network" | "gpu";
 
 function viewKind(cat: CategoryId): TelemetryView {
   if (cat === "gui") return "window";
   if (cat === "net") return "network";
+  if (cat === "gpu") return "gpu";
   return "process";
 }
 
@@ -109,6 +117,7 @@ interface State {
   loading: boolean;
   loadError: string | null;
   networkUsage: Map<string, NetworkAppUsage>;
+  gpuUsage: Map<string, GpuAppUsage>;
   theme: UiTheme;
   themePref: ThemePref;
   page: "list" | "settings" | "feedback";
@@ -131,6 +140,8 @@ interface RowRefs {
   cpuVal: HTMLElement;
   memCol: HTMLElement;
   memVal: HTMLElement;
+  gpuCol: HTMLElement;
+  gpuVal: HTMLElement;
   downloadCol: HTMLElement;
   downloadVal: HTMLElement;
   uploadCol: HTMLElement;
@@ -170,9 +181,13 @@ interface RowFocusSnapshot { key: string; appId: string | null; action: RowFocus
 
 class ProcKillApp {
   private bridge: PlatformBridge;
+  private supportedCategories: Category[] = [];
+  private hiddenCategories = new Set<CategoryId>();
   private categories: Category[] = [];
   private categoryOrder: CategoryId[] = [];
   private cancelTabDrag: (() => void) | null = null;
+  private tabsEl!: HTMLElement;
+  private catMenuEl: HTMLElement | null = null;
   private savedCategory: CategoryId;
   private root: HTMLElement;
   private s: State;
@@ -240,15 +255,7 @@ class ProcKillApp {
     );
     const initialCategory = restoreCategory(this.bridge.getPref(CATEGORY_PREF_KEY));
     this.savedCategory = initialCategory;
-    const sortPrefs = initialCategory === "net"
-      ? {
-          key: this.bridge.getPref(NET_SORT_KEY_PREF_KEY) ?? this.bridge.getPref(SORT_KEY_PREF_KEY),
-          dir: this.bridge.getPref(NET_SORT_DIR_PREF_KEY) ?? this.bridge.getPref(SORT_DIR_PREF_KEY),
-        }
-      : {
-          key: this.bridge.getPref(SORT_KEY_PREF_KEY),
-          dir: this.bridge.getPref(SORT_DIR_PREF_KEY),
-        };
+    const sortPrefs = this.readSortPrefs(initialCategory);
     const initialSort = restoreSort(sortPrefs.key, sortPrefs.dir, initialCategory);
     const display = restoreDisplayPrefs(
       this.bridge.getPref(SHOW_PID_PREF_KEY),
@@ -266,6 +273,7 @@ class ProcKillApp {
       loading: true,
       loadError: null,
       networkUsage: new Map(),
+      gpuUsage: new Map(),
       theme,
       themePref,
       page: "list",
@@ -336,6 +344,11 @@ class ProcKillApp {
       this.bridge.setPref(NET_SORT_DIR_PREF_KEY, this.s.sortDir);
       return;
     }
+    if (this.s.cat === "gpu") {
+      this.bridge.setPref(GPU_SORT_KEY_PREF_KEY, this.s.sortKey);
+      this.bridge.setPref(GPU_SORT_DIR_PREF_KEY, this.s.sortDir);
+      return;
+    }
     this.bridge.setPref(SORT_KEY_PREF_KEY, this.s.sortKey);
     this.bridge.setPref(SORT_DIR_PREF_KEY, this.s.sortDir);
   }
@@ -345,6 +358,12 @@ class ProcKillApp {
       return {
         key: this.bridge.getPref(NET_SORT_KEY_PREF_KEY) ?? this.bridge.getPref(SORT_KEY_PREF_KEY),
         dir: this.bridge.getPref(NET_SORT_DIR_PREF_KEY) ?? this.bridge.getPref(SORT_DIR_PREF_KEY),
+      };
+    }
+    if (cat === "gpu") {
+      return {
+        key: this.bridge.getPref(GPU_SORT_KEY_PREF_KEY) ?? this.bridge.getPref(SORT_KEY_PREF_KEY),
+        dir: this.bridge.getPref(GPU_SORT_DIR_PREF_KEY) ?? this.bridge.getPref(SORT_DIR_PREF_KEY),
       };
     }
     return {
@@ -365,7 +384,18 @@ class ProcKillApp {
   // ---------- 派生数据 ----------
   private sortList(list: AppRow[]): AppRow[] {
     const { sortKey, sortDir } = this.s;
-    const sorted = sortKey === "network" || sortKey === "download" || sortKey === "upload"
+    const sorted = sortKey === "gpu"
+      ? [...list].sort((a, b) => {
+          const ua = this.s.gpuUsage.get(processSelectionKey(a));
+          const ub = this.s.gpuUsage.get(processSelectionKey(b));
+          const pa = ua ? ua.gpuPct : -1;
+          const pb = ub ? ub.gpuPct : -1;
+          if (pa !== pb) return (sortDir === "asc" ? 1 : -1) * (pa - pb);
+          const ta = ua ? ua.gpuTimeSec : -1;
+          const tb = ub ? ub.gpuTimeSec : -1;
+          return (sortDir === "asc" ? 1 : -1) * (ta - tb);
+        })
+      : sortKey === "network" || sortKey === "download" || sortKey === "upload"
       ? [...list].sort((a, b) => {
           const usage = (row: AppRow) => this.s.networkUsage.get(processSelectionKey(row));
           const value = (row: AppRow) => {
@@ -469,6 +499,7 @@ class ProcKillApp {
       let list: AppRow[];
       let allForGui: AppRow[] | null = null;
       let networkApps: NetworkAppUsage[] | undefined;
+      let gpuApps: GpuAppUsage[] | undefined;
       if (cat === "gui") {
         const [all, snapshot] = await Promise.all([
           this.bridge.listProcesses("all"),
@@ -478,6 +509,11 @@ class ProcKillApp {
         const matched = rowsForGuiSnapshot(all, snapshot);
         if (!matched) throw new Error(snapshot.error || "可见窗口采集失败");
         list = matched;
+      } else if (cat === "gpu") {
+        const snapshot = await this.bridge.getGpuSnapshot();
+        if (snapshot.status !== "supported") throw new Error(snapshot.error || "GPU 采样失败");
+        gpuApps = snapshot.apps;
+        list = gpuApps.map((item) => item.app);
       } else if (cat === "net") {
         const snapshot = await this.bridge.getNetworkSnapshot();
         if (snapshot.status !== "supported") throw new Error(snapshot.error || "网络采样失败");
@@ -490,7 +526,7 @@ class ProcKillApp {
       if (seq !== this.loadSeq || !this.canRefresh || this.killingId) return;
       const targetCat = this.s.cat;
       if (cat !== targetCat) {
-        if (cat === "net" || targetCat === "net") return;
+        if (cat === "net" || targetCat === "net" || cat === "gpu" || targetCat === "gpu") return;
         if (targetCat === "gui") {
           const allRows = allForGui ?? this.bridge.getCachedProcesses?.("all") ?? (cat === "all" ? list : null);
           if (!allRows) return;
@@ -509,6 +545,9 @@ class ProcKillApp {
       if (networkApps && targetCat === "net") {
         this.s.networkUsage = new Map(networkApps.map((item) => [processSelectionKey(item.app), item]));
       }
+      if (gpuApps && targetCat === "gpu") {
+        this.s.gpuUsage = new Map(gpuApps.map((item) => [processSelectionKey(item.app), item]));
+      }
       this.s.list = this.maskKilled(list);
       this.invalidateVisible();
       this.s.loading = false;
@@ -520,6 +559,7 @@ class ProcKillApp {
       console.error("[ProcKill] load failed", e);
       this.s.loading = false;
       const message = cat === "net" ? "网络采样失败，已保留上次结果" :
+        cat === "gpu" ? "GPU 采样失败，已保留上次结果" :
         cat === "gui" ? "可见窗口刷新失败，已保留上次结果" :
         "读取进程失败，请检查权限后重试";
       this.s.loadError = message;
@@ -634,7 +674,7 @@ class ProcKillApp {
     this.headGrid.appendChild(h("span"));
     this.headGrid.appendChild(h("span", { className: "t-label", text: lay.nameHdr }));
     for (const m of lay.metrics) {
-      if (m === "cpu" || m === "mem" || m === "download" || m === "upload") {
+      if (m === "cpu" || m === "mem" || m === "gpu" || m === "download" || m === "upload") {
         this.headGrid.appendChild(this.sortHdr(metricHdrLabel(m), m));
       } else {
         const align = m === "path" ? "left" : "right";
@@ -679,7 +719,7 @@ class ProcKillApp {
   // 「界面」用上次全量快照 + 上次可见窗口 PID 先画；「网络」依赖实时流量采样，保持现状。
   private primeFromCache(): void {
     const cat = this.s.cat;
-    if (cat === "net") return;
+    if (cat === "net" || cat === "gpu") return;
     let cached: AppRow[] | null | undefined;
     if (cat === "gui") {
       const all = this.bridge.getCachedProcesses?.("all");
@@ -729,6 +769,7 @@ class ProcKillApp {
     this.s.list = [];
     this.invalidateVisible();
     this.s.networkUsage.clear();
+    this.s.gpuUsage.clear();
     this.primeFromCache();
     this.update();
     this.requestCategoryRefresh();
@@ -774,6 +815,7 @@ class ProcKillApp {
   // ---------- 键盘 ----------
   private setPage(page: "list" | "settings" | "feedback"): void {
     if (this.s.page === page) return;
+    this.closeCatMenu();
     this.safeCaretNav = false;
     if (this.s.page === "settings") this.settingsPage.closePreview();
     this.s.page = page;
@@ -809,6 +851,12 @@ class ProcKillApp {
         e.preventDefault();
         e.stopPropagation();
         this.cancelTabDrag();
+        return;
+      }
+      if (this.catMenuEl && !this.catMenuEl.hidden && key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeCatMenu();
         return;
       }
       // 首次遥测告知弹窗打开时，拦截所有列表快捷键
@@ -1188,8 +1236,16 @@ class ProcKillApp {
       className: "pk-cat-tabs",
       attrs: { role: "tablist", "aria-label": "进程分类" },
       style: { display: "flex", alignItems: "center", gap: "2px", minWidth: "0", overflowX: "auto", overflowY: "hidden" },
+      on: {
+        contextmenu: (e: MouseEvent) => {
+          e.preventDefault();
+          this.cancelTabDrag?.();
+          this.openCatMenu(e.clientX, e.clientY);
+        },
+      },
     });
-    for (const c of this.categories) {
+    this.tabsEl = tabs;
+    for (const c of this.supportedCategories) {
       const label = h("span", { style: { font: "var(--t-sm)", color: "var(--fg-2)", whiteSpace: "nowrap" }, text: c.label });
       const key = h("span", { style: { display: "none" } });
       const btn = h("button", {
@@ -1214,6 +1270,7 @@ class ProcKillApp {
       this.categoryBtns[c.id] = { btn, label, key };
       tabs.appendChild(btn);
     }
+    this.syncVisibleCategories();
     this.listToolbar = h("header", {
       className: `pk-toolbar${this.usesEmbeddedSearch ? " pk-toolbar--dev" : ""}`,
       style: {
@@ -1318,6 +1375,7 @@ class ProcKillApp {
             this.categoryOrder,
             this.categories.map((cat) => cat.id),
           );
+          this.supportedCategories = applyCategoryOrder(this.supportedCategories, this.categoryOrder);
           this.bridge.setPref(CATEGORY_ORDER_PREF_KEY, JSON.stringify(this.categoryOrder));
           this.updateTabs();
         } else {
@@ -1349,6 +1407,112 @@ class ProcKillApp {
       this.setCat(id);
       this.safeCaretNav = false;
     });
+  }
+
+  private syncVisibleCategories(): void {
+    const orderedSupported = applyCategoryOrder(this.supportedCategories, this.categoryOrder);
+    this.supportedCategories = orderedSupported;
+    const visible = applyCategoryOrder(
+      orderedSupported.filter((c) => c.id === "all" || !this.hiddenCategories.has(c.id)),
+      this.categoryOrder,
+    );
+    this.categories = visible;
+    if (!this.tabsEl) return;
+    const visibleSet = new Set(visible.map((c) => c.id));
+    for (const cat of orderedSupported) {
+      const ref = this.categoryBtns[cat.id];
+      if (!ref) continue;
+      ref.btn.style.display = visibleSet.has(cat.id) ? "inline-flex" : "none";
+    }
+    for (const cat of visible) {
+      const ref = this.categoryBtns[cat.id];
+      if (ref) this.tabsEl.appendChild(ref.btn);
+    }
+    this.updateTabs();
+  }
+
+  private ensureCatMenu(): HTMLElement {
+    if (this.catMenuEl) return this.catMenuEl;
+    const menu = h("div", {
+      className: "pk-cat-menu",
+      attrs: { role: "menu", "aria-label": "显示或隐藏栏目", hidden: "" },
+      on: {
+        contextmenu: (e: MouseEvent) => e.preventDefault(),
+      },
+    });
+    window.addEventListener("pointerdown", (e: PointerEvent) => {
+      if (menu.hidden) return;
+      const target = e.target as Node | null;
+      if (target && menu.contains(target)) return;
+      this.closeCatMenu();
+    }, true);
+    window.addEventListener("blur", () => this.closeCatMenu());
+    this.win.appendChild(menu);
+    this.catMenuEl = menu;
+    return menu;
+  }
+
+  private renderCatMenu(): void {
+    const menu = this.ensureCatMenu();
+    const ordered = applyCategoryOrder(this.supportedCategories, this.categoryOrder);
+    const items = ordered.map((cat) => {
+      const locked = cat.id === "all";
+      const checked = locked || !this.hiddenCategories.has(cat.id);
+      const checkSlot = h("span", {
+        className: "pk-cat-menu-check",
+        children: checked ? [icon("check", 13)] : [],
+      });
+      return h("button", {
+        className: "pk-cat-menu-item",
+        attrs: {
+          type: "button",
+          role: "menuitemcheckbox",
+          "aria-checked": checked ? "true" : "false",
+          ...(locked ? { disabled: "" } : {}),
+        },
+        children: [checkSlot, h("span", { text: cat.label })],
+        on: {
+          click: (e: MouseEvent) => {
+            e.stopPropagation();
+            if (!locked) this.toggleCategoryVisibility(cat.id);
+          },
+        },
+      });
+    });
+    menu.replaceChildren(...items);
+  }
+
+  private openCatMenu(clientX: number, clientY: number): void {
+    const menu = this.ensureCatMenu();
+    this.renderCatMenu();
+    menu.hidden = false;
+    const rect = menu.getBoundingClientRect();
+    const pad = 8;
+    const left = Math.max(pad, Math.min(clientX, window.innerWidth - rect.width - pad));
+    const top = Math.max(pad, Math.min(clientY, window.innerHeight - rect.height - pad));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+
+  private closeCatMenu(): void {
+    if (this.catMenuEl && !this.catMenuEl.hidden) {
+      this.catMenuEl.hidden = true;
+    }
+  }
+
+  private toggleCategoryVisibility(id: CategoryId): void {
+    if (id === "all") return;
+    if (this.hiddenCategories.has(id)) this.hiddenCategories.delete(id);
+    else this.hiddenCategories.add(id);
+    this.bridge.setPref(
+      CATEGORY_HIDDEN_PREF_KEY,
+      serializeHiddenCategories([...this.hiddenCategories]),
+    );
+    this.syncVisibleCategories();
+    this.renderCatMenu();
+    if (!this.categories.some((c) => c.id === this.s.cat)) {
+      this.setCat(this.categories[0]?.id ?? "all");
+    }
   }
 
   private buildMain(): HTMLElement {
@@ -1763,11 +1927,12 @@ class ProcKillApp {
     procWrap: HTMLElement,
     cpuCol: HTMLElement,
     memCol: HTMLElement,
+    gpuCol: HTMLElement,
     downloadCol: HTMLElement,
     uploadCol: HTMLElement,
   ): HTMLElement[] {
     const map: Record<MetricCol, HTMLElement> = {
-      procs: procWrap, cpu: cpuCol, mem: memCol, download: downloadCol, upload: uploadCol, path: procWrap,
+      procs: procWrap, cpu: cpuCol, mem: memCol, gpu: gpuCol, download: downloadCol, upload: uploadCol, path: procWrap,
     };
     const cells: HTMLElement[] = [caret, nameCol];
     for (const m of layoutForCat(this.s.cat).metrics) cells.push(map[m]);
@@ -1808,6 +1973,8 @@ class ProcKillApp {
     const cpuCol = h("div", { style: { textAlign: "right" }, children: [cpuVal] });
     const memVal = h("span", { className: "t-mono", style: { fontSize: "11px", display: "block", textAlign: "right" } });
     const memCol = h("div", { style: { textAlign: "right" }, children: [memVal] });
+    const gpuVal = h("span", { className: "t-mono", style: { fontSize: "11px", display: "block", textAlign: "right" } });
+    const gpuCol = h("div", { style: { textAlign: "right" }, children: [gpuVal] });
     const downloadVal = h("span", { className: "t-mono", style: { fontSize: "11px", display: "block", textAlign: "right", whiteSpace: "nowrap" } });
     const downloadCol = h("div", { className: "pk-network-download", style: { textAlign: "right" }, children: [downloadVal] });
     const uploadVal = h("span", { className: "t-mono", style: { fontSize: "11px", display: "block", textAlign: "right", whiteSpace: "nowrap" } });
@@ -1825,7 +1992,7 @@ class ProcKillApp {
         click: () => { this.selectById(id); },
         dblclick: () => this.toggleExpand(this.findById(id)),
       },
-      children: this.rowCellsForLayout(caret, nameCol, procWrap, cpuCol, memCol, downloadCol, uploadCol),
+      children: this.rowCellsForLayout(caret, nameCol, procWrap, cpuCol, memCol, gpuCol, downloadCol, uploadCol),
     });
 
     const helperBox = h("div", {
@@ -1836,7 +2003,7 @@ class ProcKillApp {
 
     return {
       wrap, row, caret, nameCol, nameLine, pathLine, portsLine, procWrap, procVal,
-      cpuCol, cpuVal, memCol, memVal, downloadCol, downloadVal, uploadCol, uploadVal,
+      cpuCol, cpuVal, memCol, memVal, gpuCol, gpuVal, downloadCol, downloadVal, uploadCol, uploadVal,
       helperBox, iconHolder,
       helpers: [],
       layoutKey: this.layoutKeyFor(this.s.cat),
@@ -1861,7 +2028,7 @@ class ProcKillApp {
     }
     ref.row.replaceChildren(
       ...this.rowCellsForLayout(
-        ref.caret, ref.nameCol, ref.procWrap, ref.cpuCol, ref.memCol, ref.downloadCol, ref.uploadCol,
+        ref.caret, ref.nameCol, ref.procWrap, ref.cpuCol, ref.memCol, ref.gpuCol, ref.downloadCol, ref.uploadCol,
       ),
     );
     if (ref.helpers.length) {
@@ -1908,6 +2075,10 @@ class ProcKillApp {
     }
     if (metrics.includes("cpu")) setText(ref.cpuVal, fmtCpu(a.cpu));
     if (metrics.includes("mem")) setText(ref.memVal, fmtMem(a.mem));
+    if (metrics.includes("gpu")) {
+      const usage = this.s.gpuUsage.get(processSelectionKey(a));
+      setText(ref.gpuVal, usage ? fmtGpu(usage.gpuPct) : "0.0%");
+    }
     if (this.s.cat === "net") {
       const usage = this.s.networkUsage.get(processSelectionKey(a));
       setText(ref.downloadVal, usage ? fmtRate(usage.downloadBps) : "采样中");
@@ -1932,7 +2103,7 @@ class ProcKillApp {
     const expanded = canExpand && this.s.expanded.has(a.id);
     const prev = ref.app;
     const queryChanged = ref.highlightQuery !== q;
-    if (cat !== "net" && !layoutChanged && prev === a && !queryChanged && ref.expanded === expanded &&
+    if (cat !== "net" && cat !== "gpu" && !layoutChanged && prev === a && !queryChanged && ref.expanded === expanded &&
         ref.showPid === showPid && ref.showPorts === showPorts) return;
 
     if (!prev || prev.snapshotToken !== a.snapshotToken) {
@@ -2029,9 +2200,14 @@ class ProcKillApp {
     }
     // 先按系统默认有的分类把界面画出来，能力探测放到后面：它要跑系统命令，不能让列表等它。
     this.categoryOrder = parseCategoryOrder(this.bridge.getPref(CATEGORY_ORDER_PREF_KEY));
+    this.hiddenCategories = new Set(parseHiddenCategories(this.bridge.getPref(CATEGORY_HIDDEN_PREF_KEY)));
     const platform = this.bridge.runtimePlatform;
+    this.supportedCategories = applyCategoryOrder(
+      visibleCategories(platform !== "linux", platform === "mac", platform === "mac"),
+      this.categoryOrder,
+    );
     this.categories = applyCategoryOrder(
-      visibleCategories(platform !== "linux", platform === "mac"),
+      this.supportedCategories.filter((c) => c.id === "all" || !this.hiddenCategories.has(c.id)),
       this.categoryOrder,
     );
     this.s.cat = restoreCategory(this.savedCategory, this.categories);
@@ -2052,22 +2228,30 @@ class ProcKillApp {
     void this.confirmCapabilities();
   }
 
-  // 探测结果出来后，把这台机器上用不了的分类收起来；正停在那个分类上就退回「全部」。
+  // 探测结果出来后，把这台机器上用不了的分类收起来；正停在那个分类上就退回首个可见分类。
   private async confirmCapabilities(): Promise<void> {
-    const [gui, network] = await Promise.all([
+    const [gui, gpu, network] = await Promise.all([
       this.bridge.getGuiCapability(),
+      this.bridge.getGpuCapability(),
       this.bridge.getNetworkCapability(),
     ]);
     const confirmed = applyCategoryOrder(
-      visibleCategories(gui.status === "supported", network.status === "supported"),
+      visibleCategories(gui.status === "supported", gpu.status === "supported", network.status === "supported"),
       this.categoryOrder,
     );
-    const removed = this.categories.filter((category) => !confirmed.some((item) => item.id === category.id));
+    const removed = this.supportedCategories.filter((category) => !confirmed.some((item) => item.id === category.id));
+    this.supportedCategories = confirmed;
     if (!removed.length) return;
     this.cancelTabDrag?.();
-    for (const category of removed) this.categoryBtns[category.id].btn.style.display = "none";
-    this.categories = applyCategoryOrder(confirmed, this.categoryOrder);
-    if (removed.some((category) => category.id === this.s.cat)) this.setCat("all");
+    for (const category of removed) {
+      const ref = this.categoryBtns[category.id];
+      if (ref) ref.btn.style.display = "none";
+    }
+    this.syncVisibleCategories();
+    if (this.catMenuEl && !this.catMenuEl.hidden) this.renderCatMenu();
+    if (!this.categories.some((category) => category.id === this.s.cat)) {
+      this.setCat(this.categories[0]?.id ?? "all");
+    }
   }
 }
 

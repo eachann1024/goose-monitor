@@ -18,6 +18,7 @@ const {
 } = require("./plugin-state.cjs");
 const { getVisibleWindowPids } = require("./window-provider.cjs");
 const { collectNettop, probeNettop, aggregateNetworkUsage } = require("./network-provider.cjs");
+const { probeGpu, collectGpuSnapshot } = require("./gpu-provider.cjs");
 const { collectListenPorts, attachListenPorts } = require("./port-provider.cjs");
 
 const execFileAsync = promisify(execFile);
@@ -364,6 +365,7 @@ warmProcsWin();
 
 let guiCapabilityPromise = null;
 let networkCapabilityPromise = null;
+let gpuCapabilityPromise = null;
 
 function capabilityError(error) {
   return String((error && error.message) || error || "未知错误");
@@ -422,6 +424,30 @@ async function getNetworkSnapshot() {
     const apps = aggregateNetworkUsage(rows, rates, before, after);
     attachIcons(apps.map((item) => item.app));
     return { status: "supported", sampledAt, windowMs: 1000, apps };
+  } catch (error) {
+    return { status: "error", sampledAt, apps: [], error: capabilityError(error) };
+  }
+}
+
+/** @returns {Promise<import("../packages/core/src/types").GpuCapability>} */
+function getGpuCapability() {
+  if (!IS_MAC) return Promise.resolve({ status: "unsupported", reason: "仅支持 macOS" });
+  if (!gpuCapabilityPromise) {
+    gpuCapabilityPromise = probeGpu();
+  }
+  return gpuCapabilityPromise;
+}
+
+/** @returns {Promise<import("../packages/core/src/types").GpuSnapshot>} */
+async function getGpuSnapshot() {
+  const sampledAt = Date.now();
+  try {
+    const rows = await collectAllRows();
+    const snapshot = await collectGpuSnapshot(rows);
+    if (snapshot.status === "supported" && snapshot.apps.length) {
+      attachIcons(snapshot.apps.map((item) => item.app));
+    }
+    return snapshot;
   } catch (error) {
     return { status: "error", sampledAt, apps: [], error: capabilityError(error) };
   }
@@ -670,6 +696,8 @@ window.gooseMonitor = {
   getCachedGuiSnapshot,
   getNetworkCapability,
   getNetworkSnapshot,
+  getGpuCapability,
+  getGpuSnapshot,
   listProcesses: (category) => Promise.resolve(listByCategory(category)),
   getCachedProcesses,
   killProcess: (id, snapshotToken, pids, options) => killProcess(id, snapshotToken, pids, options),

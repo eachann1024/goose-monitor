@@ -49,7 +49,7 @@ export interface AppRow {
   ports?: number[];
 }
 
-export type CategoryId = "all" | "gui" | "cpu" | "mem" | "net" | "bg";
+export type CategoryId = "all" | "gui" | "cpu" | "mem" | "gpu" | "net" | "bg";
 
 export interface Category {
   id: CategoryId;
@@ -98,6 +98,27 @@ export interface NetworkSnapshot {
   error?: string;
 }
 
+export interface GpuAppUsage {
+  app: AppRow;
+  activePids: number[];
+  gpuPct: number;
+  gpuTimeSec: number;
+  gpuMemMb?: number;
+}
+
+export interface GpuSnapshot {
+  status: "supported" | "error";
+  sampledAt: number;
+  windowMs?: number;
+  apps: GpuAppUsage[];
+  error?: string;
+}
+
+export interface GpuCapability {
+  status: "supported" | "unsupported";
+  reason?: string;
+}
+
 export type RuntimePlatform = "mac" | "win" | "linux";
 
 /** uTools 宿主与浏览器开发 mock 共用的界面契约。 */
@@ -111,6 +132,8 @@ export interface PlatformBridge {
   getCachedGuiSnapshot?(): GuiSnapshot | null;
   getNetworkCapability(): Promise<Capability>;
   getNetworkSnapshot(): Promise<NetworkSnapshot>;
+  getGpuCapability(): Promise<GpuCapability>;
+  getGpuSnapshot(): Promise<GpuSnapshot>;
   /** 列出某分类下的进程组（已做 Helper 合并）。 */
   listProcesses(category: CategoryId): Promise<AppRow[]>;
   /** 同步取上一次采集的结果，用来在新数据到达前先画出列表；没有则返回 null。 */

@@ -65,6 +65,7 @@ copyFileSync(resolve(utoolsDir, "process-role.cjs"), resolve(out, "process-role.
 copyFileSync(resolve(utoolsDir, "plugin-state.cjs"), resolve(out, "plugin-state.cjs"));
 copyFileSync(resolve(utoolsDir, "window-provider.cjs"), resolve(out, "window-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "network-provider.cjs"), resolve(out, "network-provider.cjs"));
+copyFileSync(resolve(utoolsDir, "gpu-provider.cjs"), resolve(out, "gpu-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "port-provider.cjs"), resolve(out, "port-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "win-worker.cjs"), resolve(out, "win-worker.cjs"));
 copyFileSync(resolve(utoolsDir, "icon-provider.cjs"), resolve(out, "icon-provider.cjs"));

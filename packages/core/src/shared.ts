@@ -5,25 +5,31 @@ import type { Category, CategoryId, AppRow, GuiSnapshot } from "./types";
 export const QUERY_PREF_KEY = "pk_query";
 export const CATEGORY_PREF_KEY = "pk_category";
 export const CATEGORY_ORDER_PREF_KEY = "pk_category_order";
+export const CATEGORY_HIDDEN_PREF_KEY = "pk_hidden_categories";
 export const SELECTION_PREF_KEY = "pk_selected_process";
 export const SORT_KEY_PREF_KEY = "pk_sort_key";
 export const SORT_DIR_PREF_KEY = "pk_sort_dir";
 /** 网络分类单独记，避免与通用排序互相覆盖。 */
 export const NET_SORT_KEY_PREF_KEY = "pk_net_sort_key";
 export const NET_SORT_DIR_PREF_KEY = "pk_net_sort_dir";
+/** GPU 分类单独记，避免与通用排序互相覆盖。 */
+export const GPU_SORT_KEY_PREF_KEY = "pk_gpu_sort_key";
+export const GPU_SORT_DIR_PREF_KEY = "pk_gpu_sort_dir";
 
 export const ALL_CATEGORIES: Category[] = [
   { id: "all", label: "全部", icon: "list", key: "1" },
   { id: "gui", label: "界面", icon: "monitor", key: "2" },
   { id: "cpu", label: "CPU", icon: "cpu", key: "3" },
   { id: "mem", label: "内存", icon: "memory-stick", key: "4" },
-  { id: "net", label: "网络", icon: "wifi", key: "5" },
-  { id: "bg", label: "后台", icon: "server", key: "6" },
+  { id: "gpu", label: "GPU", icon: "cpu", key: "5" },
+  { id: "net", label: "网络", icon: "wifi", key: "6" },
+  { id: "bg", label: "后台", icon: "server", key: "7" },
 ];
 
-export function visibleCategories(guiSupported: boolean, networkSupported: boolean): Category[] {
+export function visibleCategories(guiSupported: boolean, gpuSupported: boolean, networkSupported: boolean): Category[] {
   return ALL_CATEGORIES
     .filter((category) => category.id !== "gui" || guiSupported)
+    .filter((category) => category.id !== "gpu" || gpuSupported)
     .filter((category) => category.id !== "net" || networkSupported)
     .map((category, index) => ({ ...category, key: String(index + 1) }));
 }
@@ -93,6 +99,38 @@ export function mergeVisibleCategoryOrder(
   );
 }
 
+/** 解析持久化的隐藏分类列表，始终排除 "all" 以保证「全部」不可隐藏。 */
+export function parseHiddenCategories(raw: string | null): CategoryId[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<CategoryId>();
+    const result: CategoryId[] = [];
+    for (const item of parsed) {
+      if (typeof item === "string" && item !== "all" && VALID_CATEGORY_IDS.has(item) && !seen.has(item as CategoryId)) {
+        seen.add(item as CategoryId);
+        result.push(item as CategoryId);
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+export function serializeHiddenCategories(hidden: readonly CategoryId[]): string {
+  const seen = new Set<CategoryId>();
+  const result: CategoryId[] = [];
+  for (const id of hidden) {
+    if (id !== "all" && VALID_CATEGORY_IDS.has(id) && !seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return JSON.stringify(result);
+}
+
 /** 采集失败返回 null，调用方不得将 unknown 当成“没有窗口”。 */
 export function rowsForGuiSnapshot(rows: AppRow[], snapshot: GuiSnapshot): AppRow[] | null {
   if (snapshot.status !== "supported") return null;
@@ -118,14 +156,17 @@ export function cycleCategoryIndex(current: number, direction: 1 | -1, length: n
   return (current + direction + length) % length;
 }
 
-export type ProcessSortKey = "mem" | "cpu" | "procs" | "name" | "network" | "download" | "upload";
+export type ProcessSortKey = "mem" | "cpu" | "procs" | "name" | "gpu" | "network" | "download" | "upload";
 export type ProcessSortDir = "asc" | "desc";
 
 const GENERAL_SORT_KEYS: readonly ProcessSortKey[] = ["mem", "cpu", "procs", "name"];
+const GPU_SORT_KEYS: readonly ProcessSortKey[] = ["gpu", "cpu", "mem", "procs", "name"];
 const NET_SORT_KEYS: readonly ProcessSortKey[] = ["network", "download", "upload", "cpu", "mem", "name"];
 
 export function sortKeysForCategory(cat: Category["id"]): readonly ProcessSortKey[] {
-  return cat === "net" ? NET_SORT_KEYS : GENERAL_SORT_KEYS;
+  if (cat === "net") return NET_SORT_KEYS;
+  if (cat === "gpu") return GPU_SORT_KEYS;
+  return GENERAL_SORT_KEYS;
 }
 
 /** 按当前分类校验并恢复排序；非法值回落到该分类默认。 */
@@ -137,7 +178,7 @@ export function restoreSort(
   const allowed = sortKeysForCategory(cat);
   const key = allowed.includes(keyRaw as ProcessSortKey)
     ? keyRaw as ProcessSortKey
-    : (cat === "net" ? "network" : cat === "cpu" ? "cpu" : "mem");
+    : (cat === "net" ? "network" : cat === "gpu" ? "gpu" : cat === "cpu" ? "cpu" : "mem");
   const dir: ProcessSortDir = dirRaw === "asc" || dirRaw === "desc"
     ? dirRaw
     : (key === "name" ? "asc" : "desc");
@@ -322,7 +363,7 @@ export function searchInputKeyAction(key: string, isEmpty = false): SearchInputK
 
 export function sortProcessRows(
   rows: AppRow[],
-  key: Exclude<ProcessSortKey, "network" | "download" | "upload">,
+  key: Exclude<ProcessSortKey, "gpu" | "network" | "download" | "upload">,
   direction: ProcessSortDir,
 ): AppRow[] {
   return [...rows].sort((a, b) => {
@@ -356,6 +397,12 @@ export const fmtMem = (mb: number): string =>
 
 /** CPU 一位小数 + %。 */
 export const fmtCpu = (n: number): string => n.toFixed(1) + "%";
+
+/** GPU 占比：>=10% 取整，否则一位小数。 */
+export const fmtGpu = (pct: number): string => {
+  if (!Number.isFinite(pct) || pct < 0) return "0.0%";
+  return (pct >= 10 ? pct.toFixed(0) : pct.toFixed(1)) + "%";
+};
 
 export function formatListenPorts(ports: number[] | undefined): string {
   if (!ports || !ports.length) return "";

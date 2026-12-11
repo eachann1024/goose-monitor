@@ -1,6 +1,8 @@
 import type {
   AppRow,
   Capability,
+  GpuCapability,
+  GpuSnapshot,
   GuiSnapshot,
   KillOptions,
   KillResult,
@@ -56,6 +58,8 @@ export interface GooseMonitorApi {
   getCachedGuiSnapshot?(): GuiSnapshot | null;
   getNetworkCapability(): Promise<Capability>;
   getNetworkSnapshot(): Promise<NetworkSnapshot>;
+  getGpuCapability(): Promise<GpuCapability>;
+  getGpuSnapshot(): Promise<GpuSnapshot>;
 }
 
 declare global {

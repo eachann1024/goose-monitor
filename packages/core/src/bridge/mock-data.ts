@@ -125,6 +125,24 @@ export function mockNetworkSnapshot(killed: Set<string>): import("../types").Net
   };
 }
 
+export function mockGpuSnapshot(killed: Set<string>): import("../types").GpuSnapshot {
+  const { apps, sys } = snapshot(killed);
+  const rows = [...apps.slice(0, 5), ...sys.filter((s) => s.id === "wsd")];
+  const basePct = [18.4, 9.2, 14.6, 2.3, 1.1, 12.8];
+  const baseSec = [421.5, 188.2, 310.7, 45.9, 12.4, 1520.3];
+  return {
+    status: "supported",
+    sampledAt: Date.now(),
+    windowMs: 2000,
+    apps: rows.map((app, index) => ({
+      app,
+      activePids: (app.allPids || [app.pid]).slice(0, 2),
+      gpuPct: +jitter(basePct[index] ?? 1.5, 0.3, 99).toFixed(1),
+      gpuTimeSec: +(baseSec[index] ?? 10) + Math.random() * 2,
+    })),
+  };
+}
+
 // 一次性生成「同一份快照」下的分类列表 + 系统资源，保证资源条与列表数据自洽
 // （否则 list 与 stats 各取一份独立 jitter，求和对不上，干扰预览验证）。
 export function tickSnapshot(cat: CategoryId, killed: Set<string>): {

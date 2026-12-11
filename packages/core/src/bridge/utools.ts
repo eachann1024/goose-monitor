@@ -1,7 +1,7 @@
 /* uTools bridge：调 preload.js 暴露的 window.gooseMonitor.*（Node child_process 实现）。
    合并在 preload 侧完成。偏好用 utools.dbStorage 持久化。 */
 import type {
-  PlatformBridge, AppRow, CategoryId, KillOptions, KillResult, Capability, GuiSnapshot, NetworkSnapshot,
+  PlatformBridge, AppRow, CategoryId, KillOptions, KillResult, Capability, GuiSnapshot, NetworkSnapshot, GpuCapability, GpuSnapshot,
 } from "../types";
 
 export class UtoolsBridge implements PlatformBridge {
@@ -13,6 +13,8 @@ export class UtoolsBridge implements PlatformBridge {
   getCachedGuiSnapshot(): GuiSnapshot | null { return window.gooseMonitor!.getCachedGuiSnapshot?.() ?? null; }
   getNetworkCapability(): Promise<Capability> { return window.gooseMonitor!.getNetworkCapability(); }
   getNetworkSnapshot(): Promise<NetworkSnapshot> { return window.gooseMonitor!.getNetworkSnapshot(); }
+  getGpuCapability(): Promise<GpuCapability> { return window.gooseMonitor!.getGpuCapability(); }
+  getGpuSnapshot(): Promise<GpuSnapshot> { return window.gooseMonitor!.getGpuSnapshot(); }
 
   async listProcesses(category: CategoryId): Promise<AppRow[]> {
     return (await window.gooseMonitor!.listProcesses(category)) as AppRow[];

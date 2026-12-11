@@ -1,7 +1,7 @@
 /** 主列表列布局：每个分类 tab 一套列（对齐 macOS 活动监视器思路）。 */
 import type { CategoryId } from "./types";
 
-export type MetricCol = "procs" | "cpu" | "mem" | "download" | "upload" | "path";
+export type MetricCol = "procs" | "cpu" | "mem" | "gpu" | "download" | "upload" | "path";
 
 export interface CategoryColumnLayout {
   readonly gridTemplate: string;
@@ -29,6 +29,11 @@ export const LAYOUT_BY_CAT: Record<CategoryId, CategoryColumnLayout> = {
     nameHdr: "进程",
     metrics: ["procs", "cpu", "mem"],
   },
+  gpu: {
+    gridTemplate: "16px minmax(140px,1fr) 44px 56px 56px 60px",
+    nameHdr: "进程",
+    metrics: ["procs", "gpu", "cpu", "mem"],
+  },
   net: {
     gridTemplate: "16px minmax(140px,1fr) 72px 72px 56px 60px",
     nameHdr: "进程",
@@ -50,6 +55,7 @@ export function metricHdrLabel(m: MetricCol): string {
     case "procs": return "进程数";
     case "cpu": return "CPU";
     case "mem": return "内存";
+    case "gpu": return "GPU";
     case "download": return "下载";
     case "upload": return "上传";
     case "path": return "路径";

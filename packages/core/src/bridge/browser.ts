@@ -2,10 +2,10 @@
    kill 是"假关闭"（记入 killed 集合，后续快照不再包含），用于无原生后端时
    完整验证 UI / 键盘流 / 排序 / 搜索 / 不闪烁。 */
 import type {
-  PlatformBridge, AppRow, CategoryId, KillOptions, KillResult, Capability, GuiSnapshot, NetworkSnapshot, RuntimePlatform,
+  PlatformBridge, AppRow, CategoryId, KillOptions, KillResult, Capability, GuiSnapshot, NetworkSnapshot, GpuCapability, GpuSnapshot, RuntimePlatform,
 } from "../types";
 import { getProcessKillLevel } from "../shared";
-import { tickSnapshot, mockGuiPids, mockNetworkSnapshot } from "./mock-data";
+import { tickSnapshot, mockGuiPids, mockNetworkSnapshot, mockGpuSnapshot } from "./mock-data";
 
 export class BrowserBridge implements PlatformBridge {
   readonly name = "browser" as const;
@@ -32,8 +32,17 @@ export class BrowserBridge implements PlatformBridge {
     if ((await this.getNetworkCapability()).status !== "supported") return { status: "error", sampledAt: Date.now(), apps: [], error: "网络采样不可用" };
     return mockNetworkSnapshot(this.killed);
   }
+  async getGpuCapability(): Promise<GpuCapability> {
+    return this.params.get("gpu") === "off"
+      ? { status: "unsupported", reason: "disabled" }
+      : { status: "supported" };
+  }
+  async getGpuSnapshot(): Promise<GpuSnapshot> {
+    if ((await this.getGpuCapability()).status !== "supported") return { status: "error", sampledAt: Date.now(), apps: [], error: "GPU 采样不可用" };
+    return mockGpuSnapshot(this.killed);
+  }
   async listProcesses(category: CategoryId): Promise<AppRow[]> {
-    return tickSnapshot(category === "gui" || category === "net" ? "all" : category, this.killed).list;
+    return tickSnapshot(category === "gui" || category === "net" || category === "gpu" ? "all" : category, this.killed).list;
   }
 
   async killProcess(row: AppRow, options?: KillOptions): Promise<KillResult> {
