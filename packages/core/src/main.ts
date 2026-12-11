@@ -220,6 +220,7 @@ class ProcKillApp {
   // 是否运行在 uTools 环境（用于叠加 uTools 专属视觉）
   private get isUtools(): boolean { return this.bridge.name === "utools"; }
   private get usesEmbeddedSearch(): boolean { return usesEmbeddedSearch(this.bridge.name); }
+  private hostSubInputFocused = false;
 
   // 列表行复用表（当前挂载在列表中的行 + 切换分类时暂存的离屏行）
   private rows = new Map<string, RowRefs>();
@@ -230,6 +231,7 @@ class ProcKillApp {
   constructor(root: HTMLElement, bridge: PlatformBridge) {
     this.root = root;
     this.bridge = bridge;
+    this.hostSubInputFocused = this.isUtools;
     // uTools 插件窗口高度由宿主动态决定，height:100% 链可能塌缩导致列表滚不动；
     // 打上标记后 CSS 改用 100vh 固定视口高度，确保滚动区能正确收敛并响应滚轮。
     if (this.bridge.name === "utools") document.body.classList.add("utools");
@@ -877,8 +879,13 @@ class ProcKillApp {
         // 故把焦点交还给 uTools 子输入框（subInputSelect = 聚焦并选中已有内容）。
         if (this.isUtools) {
           const u = (window as any).utools;
-          if (typeof u?.subInputSelect === "function") u.subInputSelect();
-          else if (typeof u?.subInputFocus === "function") u.subInputFocus();
+          if (typeof u?.subInputSelect === "function") {
+            u.subInputSelect();
+            this.hostSubInputFocused = true;
+          } else if (typeof u?.subInputFocus === "function") {
+            u.subInputFocus();
+            this.hostSubInputFocused = true;
+          }
           return;
         }
         this.setSearch(s.query, true);
@@ -894,6 +901,7 @@ class ProcKillApp {
       } else if ((key === "ArrowRight" || key === "ArrowLeft") && plainKey) {
         const fromHostInput =
           this.isUtools &&
+          this.hostSubInputFocused &&
           document.activeElement !== this.scroll &&
           !target?.closest(".pk-list-head button, [data-row-action='expand']");
         if (fromHostInput && s.query.length > 0) return;
@@ -922,6 +930,7 @@ class ProcKillApp {
     const w = window as any;
     // 进入插件：先按 uTools 当前主题校准（auto 模式），再带词进入。
     w.__prockillEnter = (keyword: string) => {
+      this.hostSubInputFocused = true;
       this.syncAutoTheme();
       this.blurPluginChrome();
       this.trackOpen();
@@ -936,6 +945,7 @@ class ProcKillApp {
     // uTools 顶部子输入框实时驱动过滤（text 可能为空 → 清空过滤）。
     w.__prockillSubInput = (text: string) => {
       const q = typeof text === "string" ? text : "";
+      this.hostSubInputFocused = true;
       this.blurPluginChrome();
       this.setQuery(q);
       this.update();
@@ -952,6 +962,7 @@ class ProcKillApp {
     };
     // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中；空查询时左右键展开/收起。
     w.__prockillHostKey = (key: string) => {
+      this.hostSubInputFocused = true;
       const canExpand = this.s.query.length === 0 && isHostExpandListKey(key);
       if (!isHostSearchListKey(key) && !canExpand) return;
       if (this.s.page !== "list") return;
@@ -987,6 +998,9 @@ class ProcKillApp {
       className: "win",
       attrs: { "data-theme": this.s.theme },
     });
+    this.win.addEventListener("pointerdown", () => {
+      this.hostSubInputFocused = false;
+    }, true);
 
     this.win.appendChild(this.buildHeader());
     this.win.appendChild(this.buildMain());
@@ -1345,6 +1359,9 @@ class ProcKillApp {
       attrs: { id: "pk-scroll", role: "listbox", tabindex: "0", "aria-label": "进程列表，使用上下方向键移动选择，左右方向键展开或收起子进程，Tab 切换分组" },
       style: { flex: "1 1 auto", minHeight: "0", overflowY: "auto" },
     });
+    this.scroll.addEventListener("focus", () => {
+      this.hostSubInputFocused = false;
+    });
     // 加载骨架（Tab 切换 / 首屏）与文案空态（无数据 / 错误）
     this.skeletonEl = this.buildSkeleton();
     this.emptyEl = h("div", {
@@ -1535,21 +1552,21 @@ class ProcKillApp {
       this.pendingExpandScrollId = null;
       this.showSkeleton();
       this.clearAllRows();
-      this.restoreRowFocus(focusSnapshot);
+      this.restoreRowFocus(focusSnapshot, v);
       return;
     }
     if (s.loadError && v.length === 0) {
       this.pendingExpandScrollId = null;
       this.showEmpty(s.loadError);
       this.clearAllRows();
-      this.restoreRowFocus(focusSnapshot);
+      this.restoreRowFocus(focusSnapshot, v);
       return;
     }
     if (v.length === 0) {
       this.pendingExpandScrollId = null;
       this.showEmpty(s.query ? "没有匹配的进程" : "没有进程");
       this.clearAllRows();
-      this.restoreRowFocus(focusSnapshot);
+      this.restoreRowFocus(focusSnapshot, v);
       return;
     }
     this.hideListPlaceholders();
@@ -1596,7 +1613,7 @@ class ProcKillApp {
     }
     if (frag) this.scroll.insertBefore(frag, cursor);
 
-    this.restoreRowFocus(focusSnapshot);
+    this.restoreRowFocus(focusSnapshot, v);
 
     // 方向键选择越过可视中线后才跟随；轮询与鼠标选择不触发居中大跳。
     const direction = this.pendingScrollDirection;
@@ -1693,8 +1710,14 @@ class ProcKillApp {
     return { key, action };
   }
 
-  private restoreRowFocus(snapshot: RowFocusSnapshot | null): void {
+  private restoreRowFocus(snapshot: RowFocusSnapshot | null, rows: AppRow[]): void {
     if (!snapshot) return;
+    const app = rows.find((row) => encodeURIComponent(processSelectionKey(row)) === snapshot.key);
+    const ref = app ? this.rows.get(app.id) : undefined;
+    if (ref && !ref.caret.disabled) {
+      if (document.activeElement !== ref.caret) ref.caret.focus({ preventScroll: true });
+      return;
+    }
     if (document.activeElement !== this.scroll) this.scroll.focus({ preventScroll: true });
   }
 
@@ -1725,12 +1748,12 @@ class ProcKillApp {
 
     const caret = h("button", {
       className: "pk-row-caret",
-      attrs: { type: "button", tabindex: "-1", "data-row-action": "expand", "aria-label": `${a.name} 的子进程`, "aria-expanded": "false" },
+      attrs: { type: "button", "data-row-action": "expand", "aria-label": `${a.name} 的子进程`, "aria-expanded": "false" },
       style: {
         width: "16px", height: "16px", display: "grid", placeItems: "center",
         border: "none", background: "transparent", cursor: "pointer", padding: "0",
       },
-      on: { click: (e) => { e.stopPropagation(); this.selectById(id, true); this.toggleExpand(this.findById(id)); } },
+      on: { click: (e) => { e.stopPropagation(); this.selectById(id, false); this.toggleExpand(this.findById(id)); } },
     });
 
     const iconHolder = h("span", { style: { display: "inline-flex" } });
