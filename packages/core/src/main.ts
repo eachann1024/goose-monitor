@@ -894,6 +894,10 @@ class ProcKillApp {
       const hostSearchList = this.isUtools && isHostSearchListKey(e.key);
       const hostForwarded = this.isUtools && !document.hasFocus();
       const plainKey = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+      if (hostForwarded && key === "Enter") {
+        e.preventDefault();
+        return;
+      }
       if (target === this.searchInput) {
         if (key === "Enter") {
           e.preventDefault();

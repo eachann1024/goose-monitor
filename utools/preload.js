@@ -800,9 +800,7 @@ window.gooseMonitor = {
       if (typeof utools.onSubInputEnter === "function") {
         try {
           utools.onSubInputEnter(() => {
-            if (typeof window.__prockillTryKill === "function") {
-              try { window.__prockillTryKill(); } catch (e) { console.error("[ProcKill] __prockillTryKill 调用失败", e); }
-            }
+            window.__prockillHostKey?.("Enter");
           });
         } catch (e) { /* 宿主未实现则忽略 */ }
       }
