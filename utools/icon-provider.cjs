@@ -150,14 +150,22 @@ function linuxDataDirs(env = process.env, home = os.homedir()) {
 }
 
 // Exec 行的第一个真正的程序名：跳过 `env VAR=1` 前缀，去掉引号和 %U 之类的占位符。
-function desktopExecName(exec) {
+function desktopExecutable(exec) {
   const tokens = String(exec || "").match(/"[^"]*"|\S+/g) || [];
+  const launcher = tokens.findIndex(t => /^(?:.*\/)?(?:flatpak|snap)$/.test(t));
+  if (launcher >= 0 && tokens[launcher + 1] === "run") {
+    return tokens.slice(launcher + 2).find(t => !t.startsWith("-"))?.toLowerCase() || "";
+  }
   for (const raw of tokens) {
     const token = raw.replace(/^"|"$/g, "");
-    if (token === "env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(token) || token.startsWith("%")) continue;
-    return path.posix.basename(token).toLowerCase();
+    if (path.posix.basename(token) === "env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(token) || token.startsWith("%")) continue;
+    return token;
   }
   return "";
+}
+
+function desktopExecName(exec) {
+  return path.posix.basename(desktopExecutable(exec)).toLowerCase();
 }
 
 function parseDesktopEntry(text) {
@@ -177,7 +185,7 @@ function parseDesktopEntry(text) {
 }
 
 /** 扫一遍所有 .desktop，建一张「程序名 → 图标名」的表。排在前面的目录优先（用户自己的盖过系统的）。 */
-function buildDesktopIndex(dataDirs, fsImpl = fs) {
+async function buildDesktopIndex(dataDirs, io = fs.promises) {
   const index = new Map();
   const add = (name, icon) => {
     const key = String(name || "").toLowerCase();
@@ -186,12 +194,19 @@ function buildDesktopIndex(dataDirs, fsImpl = fs) {
   for (const dataDir of dataDirs) {
     const appDir = path.join(dataDir, "applications");
     let files = [];
-    try { files = fsImpl.readdirSync(appDir); } catch (_) { continue; }
+    try { files = await io.readdir(appDir); } catch (_) { continue; }
     for (const file of files) {
       if (!file.endsWith(".desktop")) continue;
       let entry;
-      try { entry = parseDesktopEntry(fsImpl.readFileSync(path.join(appDir, file), "utf8")); } catch (_) { continue; }
+      try {
+        const source = path.join(appDir, file);
+        const stat = await io.stat(source);
+        if (!stat.isFile() || stat.size > MAX_ICON_BYTES) continue;
+        entry = parseDesktopEntry(await io.readFile(source, "utf8"));
+      } catch (_) { continue; }
       if (!entry.Icon) continue;
+      const executable = desktopExecutable(entry.Exec);
+      if (executable.startsWith("/") && !index.has(executable)) index.set(executable, entry.Icon);
       add(desktopExecName(entry.Exec), entry.Icon);
       add(entry.StartupWMClass, entry.Icon);
       add(file.slice(0, -".desktop".length), entry.Icon);
@@ -202,47 +217,53 @@ function buildDesktopIndex(dataDirs, fsImpl = fs) {
 
 const ICON_SIZES = ["64x64", "48x48", "96x96", "128x128", "256x256", "scalable", "32x32", "512x512"];
 
-/** 把图标名变成真实文件：绝对路径直接用；否则按主题目录、尺寸、扩展名挨个找，最后找 pixmaps。 */
-function resolveLinuxIconFile(icon, dataDirs, home = os.homedir(), fsImpl = fs) {
+// 每个主题目录只列举一次，避免为每个进程同步探测数百个候选文件。
+async function buildThemeIndex(dataDirs, home) {
+  const files = new Map();
+  const list = async dir => fs.promises.readdir(dir).catch(() => []);
+  async function add(dir) {
+    for (const file of await list(dir)) {
+      if (/\.(png|svg)$/i.test(file) && !files.has(file)) files.set(file, path.join(dir, file));
+    }
+  }
+  for (const root of [path.join(home, ".icons"), ...dataDirs.map(dir => path.join(dir, "icons"))]) {
+    const themes = await list(root);
+    for (const theme of ["hicolor", ...themes.filter(t => t !== "hicolor").slice(0, 6)]) {
+      if (!themes.includes(theme)) continue;
+      for (const size of ICON_SIZES) await add(path.join(root, theme, size, "apps"));
+    }
+  }
+  for (const dir of dataDirs) await add(path.join(dir, "pixmaps"));
+  return files;
+}
+
+function resolveLinuxIconFile(icon, files) {
   if (!icon) return null;
-  if (icon.startsWith("/")) return fsImpl.existsSync(icon) && /\.(png|svg)$/i.test(icon) ? icon : null;
+  if (path.isAbsolute(icon)) return /\.(png|svg)$/i.test(icon) ? icon : null;
   const name = icon.replace(/\.(png|svg|xpm)$/i, "");
-  const iconRoots = [path.join(home, ".icons"), ...dataDirs.map((dir) => path.join(dir, "icons"))];
-  for (const root of iconRoots) {
-    let themes = [];
-    try { themes = fsImpl.readdirSync(root); } catch (_) { continue; }
-    // hicolor 是应用自己装图标的标准位置，放最前；其余主题最多再看几个，免得在大量主题里空转。
-    themes = ["hicolor", ...themes.filter((theme) => theme !== "hicolor").slice(0, 6)];
-    for (const theme of themes) {
-      for (const size of ICON_SIZES) {
-        for (const ext of [".png", ".svg"]) {
-          const file = path.join(root, theme, size, "apps", name + ext);
-          if (fsImpl.existsSync(file)) return file;
-        }
-      }
-    }
-  }
-  for (const dir of ["/usr/share/pixmaps", "/usr/local/share/pixmaps"]) {
-    for (const ext of [".png", ".svg"]) {
-      const file = path.join(dir, name + ext);
-      if (fsImpl.existsSync(file)) return file;
-    }
-  }
-  return null;
+  return files.get(name + ".png") || files.get(name + ".svg") || null;
 }
 
 function createLinuxResolver(dataDirs = linuxDataDirs(), home = os.homedir()) {
-  let index = null;
-  return (key, row) => {
-    if (!index) index = buildDesktopIndex(dataDirs);
-    const names = [path.posix.basename(String(row.path || "")), row.name]
-      .map((value) => String(value || "").toLowerCase()).filter(Boolean);
-    for (const name of names) {
-      const icon = index.get(name) || index.get(name.replace(/-bin$|\.bin$/, ""));
-      if (!icon) continue;
-      const file = resolveLinuxIconFile(icon, dataDirs, home);
-      const url = file && fileDataUrl(file);
-      if (url) return url;
+  let index, files, expires = 0;
+  return async (key, row) => {
+    if (Date.now() >= expires) {
+      [index, files] = await Promise.all([buildDesktopIndex(dataDirs), buildThemeIndex(dataDirs, home)]);
+      expires = Date.now() + 60000;
+    }
+    for (const raw of [path.posix.basename(row.path || ""), row.name]) {
+      if (!raw) continue;
+      const name = raw.toLowerCase().replace(/-bin$|\.bin$/, "");
+      const icon = index.get(row.path) || index.get(raw.toLowerCase()) || index.get(name) || name;
+      const file = resolveLinuxIconFile(icon, files);
+      if (!file) continue;
+      try {
+        const stat = await fs.promises.stat(file);
+        if (!stat.isFile() || !stat.size || stat.size > MAX_ICON_BYTES) continue;
+        const mime = /\.svg$/i.test(file) ? "image/svg+xml" : "image/png";
+        const url = "data:" + mime + ";base64," + await fs.promises.readFile(file, "base64");
+        if (validIcon(url)) return url;
+      } catch (_) { /* 文件消失或无权限，继续尝试显示名 */ }
     }
     return null;
   };
