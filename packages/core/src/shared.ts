@@ -6,7 +6,6 @@ export const QUERY_PREF_KEY = "pk_query";
 export const CATEGORY_PREF_KEY = "pk_category";
 export const CATEGORY_ORDER_PREF_KEY = "pk_category_order";
 export const CATEGORY_HIDDEN_PREF_KEY = "pk_hidden_categories";
-export const SELECTION_PREF_KEY = "pk_selected_process";
 export const SORT_KEY_PREF_KEY = "pk_sort_key";
 export const SORT_DIR_PREF_KEY = "pk_sort_dir";
 /** 网络分类单独记，避免与通用排序互相覆盖。 */
@@ -334,13 +333,14 @@ export interface CenterScrollInput {
   direction: -1 | 1;
 }
 
-/** 只有选中行中心越过可视中线才跟随，目标值按内容边界 clamp。 */
+/** 键盘选择越过中线时跟随。手动滚动或重排后，优先让离屏选中行回到视野。 */
 export function centeredSelectionScroll(input: CenterScrollInput): number {
   const { scrollTop, clientHeight, scrollHeight, rowTop, rowHeight, direction } = input;
   const rowCenter = rowTop + rowHeight / 2;
   const viewportCenter = scrollTop + clientHeight / 2;
   const crossed = direction > 0 ? rowCenter > viewportCenter : rowCenter < viewportCenter;
-  if (!crossed) return scrollTop;
+  const inView = rowTop >= scrollTop && rowTop + rowHeight <= scrollTop + clientHeight;
+  if (inView && !crossed) return scrollTop;
   return Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), rowCenter - clientHeight / 2));
 }
 

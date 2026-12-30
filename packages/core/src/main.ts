@@ -17,7 +17,6 @@ import {
   CATEGORY_ORDER_PREF_KEY,
   CATEGORY_HIDDEN_PREF_KEY,
   QUERY_PREF_KEY,
-  SELECTION_PREF_KEY,
   SORT_KEY_PREF_KEY,
   SORT_DIR_PREF_KEY,
   NET_SORT_KEY_PREF_KEY,
@@ -195,9 +194,6 @@ class ProcKillApp {
   private refreshInFlight = false;
   private pageSuspended = false;
   private toastTimer: number | null = null;
-  // 仅在用户主动改变选中项（键盘上下导航）时置 true，updateList 据此把选中项滚入视野一次。
-  // 轮询刷新不置位 → 不会在用户下滑时把列表强行拉回顶部。
-  private pendingScrollDirection: -1 | 1 | null = null;
   private pendingExpandScrollId: string | null = null;
   private selectionFallbackIndex = 0;
   private safeCaretNav = false;
@@ -426,9 +422,18 @@ class ProcKillApp {
   }
   private invalidateVisible(): void { this.visibleCache = null; }
 
-  private get selApp(): AppRow | null {
+  private selectedIndex(rows: AppRow[]): number {
     const key = this.s.selectedKey;
-    return key ? this.visible.find((row) => processSelectionKey(row) === key) || null : null;
+    if (!key) return -1;
+    // 轮询或排序可能改变位置，只有进程组和快照都匹配时才复用索引。
+    const index = this.selectionFallbackIndex;
+    if (rows[index] && processSelectionKey(rows[index]) === key) return index;
+    return rows.findIndex((row) => processSelectionKey(row) === key);
+  }
+
+  private get selApp(): AppRow | null {
+    const rows = this.visible;
+    return rows[this.selectedIndex(rows)] ?? null;
   }
 
   // ---------- 数据加载 ----------
@@ -591,7 +596,7 @@ class ProcKillApp {
         this.s.list = this.s.list.filter((a) => a.id !== app.id);
         this.s.expanded.delete(app.id);
         this.invalidateVisible();
-        if (this.s.selectedKey === processSelectionKey(app)) this.setSelectedKey(null);
+        if (this.s.selectedKey === processSelectionKey(app)) this.s.selectedKey = null;
       } else {
         this.toast(`结束失败：${res.error || "权限不足或进程已退出"}`);
       }
@@ -694,14 +699,8 @@ class ProcKillApp {
     this.rebuildListHeader();
   }
 
-  private setSelectedKey(key: string | null): void {
-    this.s.selectedKey = key;
-    this.bridge.setPref(SELECTION_PREF_KEY, key ?? "");
-  }
-
   private rememberSelectionIndex(): void {
-    if (!this.s.selectedKey) return;
-    const index = this.visible.findIndex((row) => processSelectionKey(row) === this.s.selectedKey);
+    const index = this.selectedIndex(this.visible);
     if (index >= 0) this.selectionFallbackIndex = index;
   }
 
@@ -709,7 +708,7 @@ class ProcKillApp {
     this.safeCaretNav = false;
     this.selectionFallbackIndex = 0;
     // 搜索结果变化后默认选中第一条，避免沿用仍然命中的旧选中项。
-    this.setSelectedKey(null);
+    this.s.selectedKey = null;
     this.s.query = restoreQuery(query);
     this.invalidateVisible();
     this.bridge.setPref(QUERY_PREF_KEY, this.s.query);
@@ -1041,19 +1040,26 @@ class ProcKillApp {
       !!activeEl?.closest("[data-row-action='expand']") ||
       (this.safeCaretNav && !fromNonListControl);
     const v = this.visible;
-    const current = this.s.selectedKey
-      ? v.findIndex((row) => processSelectionKey(row) === this.s.selectedKey)
-      : -1;
+    const current = this.selectedIndex(v);
     const next = moveSelection(current, direction, v.length);
-    this.setSelectedKey(next >= 0 ? processSelectionKey(v[next]) : null);
-    this.selectionFallbackIndex = Math.max(0, next);
-    this.pendingScrollDirection = direction;
-    this.update();
-    if (fromCatTab && v.length > 0) {
+    if (next < 0) return;
+    const app = v[next];
+    const nextRef = this.rows.get(app.id);
+    // 长按时逐步同步选择和结束目标，只更新涉及的两行。列表内容由刷新路径维护。
+    if (next !== current) {
+      this.s.selectedKey = processSelectionKey(app);
+      this.selectionFallbackIndex = next;
+      const prevRef = current >= 0 ? this.rows.get(v[current].id) : undefined;
+      if (prevRef) this.applyRowSelection(prevRef, false);
+      if (nextRef) this.applyRowSelection(nextRef, true);
+      this.updateCloseHint(app);
+      this.updateActiveDescendant(app);
+    }
+    if (nextRef) this.scrollToSelection(nextRef.row, direction);
+    if (fromCatTab) {
       this.safeCaretNav = false;
       this.scroll?.focus({ preventScroll: true });
-    } else if (fromCaret && next >= 0 && next !== current) {
-      const nextRef = this.rows.get(v[next].id);
+    } else if (fromCaret && next !== current) {
       if (nextRef && !nextRef.caret.disabled) {
         this.safeCaretNav = false;
         nextRef.caret.focus({ preventScroll: true });
@@ -1651,8 +1657,8 @@ class ProcKillApp {
     const v = this.visible;
     if (!(s.loading && v.length === 0)) {
       const restored = reconcileSelectionKey(s.selectedKey, v, this.selectionFallbackIndex);
-      if (restored !== s.selectedKey) this.setSelectedKey(restored);
-      if (restored) this.selectionFallbackIndex = Math.max(0, v.findIndex((row) => processSelectionKey(row) === restored));
+      s.selectedKey = restored;
+      if (restored) this.rememberSelectionIndex();
     }
 
     this.updateHeader();
@@ -1661,9 +1667,7 @@ class ProcKillApp {
     this.updateList(v);
   }
 
-  private updateHeader(): void {
-    const s = this.s;
-    const sel = this.selApp;
+  private updateCloseHint(sel: AppRow | null): void {
     const level = getProcessKillLevel(sel);
     const isForbidden = level === "forbidden";
     const isSystem = !!sel && level === "system";
@@ -1682,7 +1686,11 @@ class ProcKillApp {
     this.closeHint.setAttribute("aria-label", tip);
     this.closeHint.style.opacity = this.closeHint.disabled ? "0.45" : "1";
     this.closeHint.style.cursor = this.closeHint.disabled ? "default" : "pointer";
+  }
 
+  private updateHeader(): void {
+    const s = this.s;
+    this.updateCloseHint(this.selApp);
     // 列头高亮 + 箭头（仅可排序的 CPU/内存列）
     for (const hdr of this.headGrid.querySelectorAll("button[data-key]")) {
       const el = hdr as HTMLElement;
@@ -1739,11 +1747,32 @@ class ProcKillApp {
     if (this.searchInput.value !== s.query) this.searchInput.value = s.query;
   }
 
+  private scrollToSelection(row: HTMLElement, direction: -1 | 1): void {
+    const cont = this.scroll;
+    const rect = row.getBoundingClientRect();
+    const scrollTop = cont.scrollTop;
+    const target = centeredSelectionScroll({
+      scrollTop,
+      clientHeight: cont.clientHeight,
+      scrollHeight: cont.scrollHeight,
+      rowTop: rect.top - cont.getBoundingClientRect().top + scrollTop,
+      rowHeight: rect.height,
+      direction,
+    });
+    if (target !== scrollTop) cont.scrollTop = target;
+  }
+
+  private updateActiveDescendant(selected: AppRow | null): void {
+    if (selected) this.scroll.setAttribute("aria-activedescendant", `pk-row-${this.domId(selected.id)}`);
+    else this.scroll.removeAttribute("aria-activedescendant");
+  }
+
   // 列表增量 diff：复用/新增/移除/重排，只动必要节点。
   private updateList(v: AppRow[]): void {
     const s = this.s;
     const focusSnapshot = this.captureRowFocus();
-    if (v.length === 0) this.scroll.removeAttribute("aria-activedescendant");
+    const selected = this.selApp;
+    this.updateActiveDescendant(selected);
 
     // 加载中且无数据：骨架屏，不用「加载中」文案
     if (s.loading && v.length === 0) {
@@ -1768,9 +1797,6 @@ class ProcKillApp {
       return;
     }
     this.hideListPlaceholders();
-    const selected = this.selApp;
-    if (selected) this.scroll.setAttribute("aria-activedescendant", `pk-row-${this.domId(selected.id)}`);
-    else this.scroll.removeAttribute("aria-activedescendant");
 
     const q = searchHighlightQuery(s.query.trim().toLowerCase());
     const showPorts = portsVisibleOnPage(s.showPorts, s.cat);
@@ -1812,25 +1838,6 @@ class ProcKillApp {
     if (frag) this.scroll.insertBefore(frag, cursor);
 
     this.restoreRowFocus(focusSnapshot, v);
-
-    // 方向键选择越过可视中线后才跟随；轮询与鼠标选择不触发居中大跳。
-    const direction = this.pendingScrollDirection;
-    const sel = direction ? this.selApp : null;
-    this.pendingScrollDirection = null;
-    const el = sel && this.rows.get(sel.id)?.row;
-    if (el && direction) {
-      const cont = this.scroll;
-      const rRect = el.getBoundingClientRect();
-      const cRect = cont.getBoundingClientRect();
-      cont.scrollTop = centeredSelectionScroll({
-        scrollTop: cont.scrollTop,
-        clientHeight: cont.clientHeight,
-        scrollHeight: cont.scrollHeight,
-        rowTop: rRect.top - cRect.top + cont.scrollTop,
-        rowHeight: rRect.height,
-        direction,
-      });
-    }
 
     // 展开子进程后若组底溢出视口底部，温和滚入视野且保证父行不被滚出顶部。
     const expandId = this.pendingExpandScrollId;
@@ -2052,7 +2059,7 @@ class ProcKillApp {
     const app = index >= 0 ? this.visible[index] : null;
     if (app) {
       this.selectionFallbackIndex = index;
-      this.setSelectedKey(processSelectionKey(app));
+      this.s.selectedKey = processSelectionKey(app);
       this.update();
       if (focusList) this.scroll.focus({ preventScroll: true });
     }
