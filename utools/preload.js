@@ -100,13 +100,14 @@ function isGraphicalApp(exe) {
 
 /* ---- 真实应用图标 ----
    三个系统的取法都在 icon-provider.cjs。列表从不等图标：有缓存的立刻贴上，没缓存的后台取，
-   取到后调前端的 window.__prockillIconsReady 让列表重画一遍。 */
+   取到后通过 window.__prockillIconsReady 批量更新匹配行的图标。 */
 const { createIconProvider } = require("./icon-provider.cjs");
 const { winWorker, parseProcs, createCpuTracker } = require("./win-worker.cjs");
 
 const iconProvider = createIconProvider({
-  onReady: () => {
-    if (typeof window.__prockillIconsReady === "function") window.__prockillIconsReady();
+  fileIcon: file => window.utools?.getFileIcon?.(file),
+  onReady: entries => {
+    window.__prockillIconsReady?.(entries);
   },
   winIcons: async (files) => {
     const payload = Buffer.from(JSON.stringify(files), "utf8").toString("base64");
@@ -120,8 +121,9 @@ function simpleHash(s) {
   return h.toString(36);
 }
 
-function attachIcons(rows) {
-  return iconProvider.attach(rows);
+function attachUsageIcons(apps) {
+  const rows = iconProvider.attach(apps.map(item => item.app));
+  return apps.map((item, i) => ({ ...item, app: rows[i] }));
 }
 
 /* ---- 采集原始进程（异步，不阻塞事件循环）---- */
@@ -306,7 +308,7 @@ function rowsForCategory(all, category) {
     rows = rows.filter((r) => (r.allPids || [r.pid]).some((pid) => pidSet.has(pid)));
   }
   rows = [...rows].sort(category === "cpu" ? (a, b) => b.cpu - a.cpu : (a, b) => b.mem - a.mem);
-  return attachIcons(rows);
+  return iconProvider.attach(rows);
 }
 
 /** 同步返回上一次快照里该分类的行；没有快照返回 null。 */
@@ -422,8 +424,7 @@ async function getNetworkSnapshot() {
     const rows = merge(after);
     attachListenPorts(rows, portsByPid);
     const apps = aggregateNetworkUsage(rows, rates, before, after);
-    attachIcons(apps.map((item) => item.app));
-    return { status: "supported", sampledAt, windowMs: 1000, apps };
+    return { status: "supported", sampledAt, windowMs: 1000, apps: attachUsageIcons(apps) };
   } catch (error) {
     return { status: "error", sampledAt, apps: [], error: capabilityError(error) };
   }
@@ -445,7 +446,7 @@ async function getGpuSnapshot() {
     const rows = await collectAllRows();
     const snapshot = await collectGpuSnapshot(rows);
     if (snapshot.status === "supported" && snapshot.apps.length) {
-      attachIcons(snapshot.apps.map((item) => item.app));
+      return { ...snapshot, apps: attachUsageIcons(snapshot.apps) };
     }
     return snapshot;
   } catch (error) {
@@ -688,6 +689,7 @@ async function killProcess(id, snapshotToken, pids, options) {
 }
 
 window.gooseMonitor = {
+  invalidateIcon: (key, url) => iconProvider.invalidate(key, url),
   getRuntimePlatform: () => IS_MAC ? "mac" : IS_WIN ? "win" : "linux",
   getOsVersion: () => String(os.release()).split(".")[0],
   getArch: () => process.arch,

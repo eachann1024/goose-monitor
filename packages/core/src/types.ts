@@ -41,6 +41,8 @@ export interface AppRow {
   sys?: boolean;
   /** 来自系统目录的应用或进程；真实图标缺失时使用独立系统图标。 */
   systemOwned?: boolean;
+  /** 本地图标来源，与进程选择和结束操作无关。 */
+  iconKey?: string;
   /** 真实图标 data URL（运行时由后端提供，可选）。 */
   iconUrl?: string;
   /** 合并组下所有 PID，kill 时需要。 */

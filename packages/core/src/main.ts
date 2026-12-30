@@ -147,6 +147,7 @@ interface RowRefs {
   uploadVal: HTMLElement;
   helperBox: HTMLElement; // helper 行的挂载容器
   iconHolder: HTMLElement;
+  renderedIcon?: string;
   helpers: HelperRefs[];
   layoutKey: string;
   app?: AppRow;
@@ -734,21 +735,30 @@ class ProcKillApp {
   }
 
   // 图标是后台取的，取到后只把图标补到现有的行上，不重新采集。
-  private applyReadyIcons(): void {
-    const cached = this.bridge.getCachedProcesses?.("all");
-    if (!cached) return;
-    const icons = new Map<string, string>();
-    for (const row of cached) if (row.iconUrl) icons.set(row.id, row.iconUrl);
+  private applyReadyIcons(entries: [string, string][]): void {
+    const icons = new Map(entries);
     let changed = false;
-    this.s.list = this.s.list.map((row) => {
-      const url = icons.get(row.id);
+    const list = this.s.list.map(row => {
+      const url = row.iconKey && icons.get(row.iconKey);
       if (!url || row.iconUrl === url) return row;
       changed = true;
-      return { ...row, iconUrl: url };
+      const updated = { ...row, iconUrl: url };
+      const ref = this.rows.get(row.id);
+      if (ref && ref.app === row) {
+        this.renderIcon(ref, updated);
+        ref.app = updated;
+      }
+      return updated;
     });
-    if (!changed) return;
-    this.invalidateVisible();
-    this.update();
+    if (changed) {
+      this.s.list = list;
+      this.invalidateVisible();
+    }
+  }
+
+  private renderIcon(ref: RowRefs, app: AppRow): void {
+    ref.renderedIcon = app.iconUrl;
+    ref.iconHolder.replaceChildren(appIcon(app, 18, 5));
   }
 
   private setCat(cat: CategoryId): void {
@@ -989,7 +999,7 @@ class ProcKillApp {
       this.setSearch(typeof keyword === "string" ? keyword : "", true);
       this.requestRefresh();
     };
-    w.__prockillIconsReady = () => this.applyReadyIcons();
+    w.__prockillIconsReady = (entries: [string, string][]) => this.applyReadyIcons(entries);
     w.__prockillOut = () => {
       this.stopPolling();
       void flush(true);
@@ -2132,9 +2142,9 @@ class ProcKillApp {
       }
     }
 
-    if (!prev || prev.sys !== a.sys || prev.systemOwned !== a.systemOwned || prev.iconUrl !== a.iconUrl ||
-        (a.iconUrl && prev.name !== a.name)) {
-      ref.iconHolder.replaceChildren(appIcon(a, 18, 5));
+    if (!prev || prev.sys !== a.sys || prev.systemOwned !== a.systemOwned || ref.renderedIcon !== a.iconUrl ||
+        prev.name !== a.name || prev.iconKey !== a.iconKey) {
+      this.renderIcon(ref, a);
     }
     setHighlightedText(ref.nameLine, a.name, q, queryChanged);
     const portsText = showPorts ? formatListenPorts(a.ports) : "";

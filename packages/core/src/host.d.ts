@@ -29,6 +29,7 @@ export interface UtoolsApi {
   isLinux?: () => boolean;
   getAppVersion?: () => string;
   getUser?: () => { nickname?: string } | null;
+  getFileIcon?: (file: string) => string;
   getWindowType?: () => string;
   setSubInput?: (
     onChange: (details: { text: string }) => void,
@@ -47,6 +48,7 @@ export interface UtoolsApi {
 }
 
 export interface GooseMonitorApi {
+  invalidateIcon?(key: string, url: string): void;
   listProcesses(category: string): Promise<AppRow[]>;
   getCachedProcesses?(category: string): AppRow[] | null;
   killProcess(id: string, snapshotToken: string, pids: number[], options?: KillOptions): Promise<KillResult>;
@@ -73,7 +75,7 @@ declare global {
     __prockillOut?: () => void;
     __prockillSubInput?: (text: string) => void;
     __prockillTryKill?: () => void;
-    __prockillIconsReady?: () => void;
+    __prockillIconsReady?: (entries: [string, string][]) => void;
     __prockillMoveSel?: (delta: number) => void;
     __prockillHostKey?: (key: string) => void;
     __prockillHostInactive?: boolean;

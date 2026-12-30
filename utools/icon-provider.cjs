@@ -3,7 +3,7 @@
    - Windows：exe 自带的图标（交给常驻 PowerShell 取）；商店应用读安装目录里的 Logo 图片。
    - Linux：按 .desktop 文件找到图标名，再到图标主题目录里找对应的 PNG / SVG。
    取图标比列进程慢得多，所以列表从不等它：attach 只把已经缓存的图标贴上，没缓存的排进
-   后台队列，取到后通知界面重画。结果同时存一份到临时目录，下次打开插件直接就有。 */
+   后台队列，取到后通知界面重画。结果同时存一份到用户缓存目录，下次打开插件直接就有。 */
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -236,125 +236,181 @@ function iconKeyFor(platform, row) {
   return p || (row && row.name) || null;
 }
 
+function validIcon(url) {
+  if (typeof url !== "string" || url.length > MAX_ICON_BYTES * 4 / 3 + 64) return false;
+  if (url.startsWith("data:image/png;base64,iVBORw0KGgo")) {
+    const header = Buffer.from(url.slice(22, 54), "base64");
+    return header.length === 24 && header.readUInt32BE(16) <= 2048 && header.readUInt32BE(20) <= 2048;
+  }
+  return url.startsWith("data:image/svg+xml;base64,") &&
+    safeSvg(Buffer.from(url.split(",")[1], "base64").toString("utf8"));
+}
+
+function safeSvg(text) {
+  return /<svg[\s>]/i.test(text) && !/<(?:script|foreignObject)\b|<!ENTITY|@import|(?:href\s*=\s*["']|url\(\s*["']?)(?!#)/i.test(text);
+}
+
 /**
- * @param {{ platform?: string, cacheFile?: string, onReady?: () => void,
- *           winIcons?: (files: string[]) => Promise<string[]> }} options
- * winIcons：给一批 exe 路径，按顺序还回 PNG 的 base64（没有图标的位置是空串）。
+ * @param {{ platform?: string, cacheFile?: string, onReady?: (entries: [string,string][]) => void,
+ *           fileIcon?: (file: string) => string, winIcons?: (files: string[]) => Promise<string[]> }} options
  */
 function createIconProvider(options = {}) {
   const platform = options.platform || process.platform;
   const cacheFile = options.cacheFile === undefined
-    ? path.join(os.tmpdir(), "goose-monitor-icons-v1-" + platform + ".json")
+    ? path.join(os.homedir(), ".cache", "goose-monitor", "icons-v2-" + platform + ".json")
     : options.cacheFile;
-  const cache = new Map(); // 键 -> data URL；取不到的记 null，这次运行内不再重试
-  const queue = new Map(); // 键 -> 行（只留取图标要用的字段）
+  const cache = new Map();
+  const failures = new Map();
+  const queue = new Map();
+  const ready = new Map();
+  const linuxResolve = platform === "linux" ? createLinuxResolver() : null;
   let pumping = false;
-  let savedAt = Date.now();
   let saveTimer = null;
   let readyTimer = null;
-  const linuxResolve = platform === "linux" ? createLinuxResolver() : null;
+  let savedAt = Date.now();
+  let bytes = 0;
+  const byteLimit = 12 << 20;
+
+  function remember(key, url) {
+    bytes += url.length - (cache.get(key)?.length || 0);
+    cache.set(key, url);
+    while (cache.size > CACHE_LIMIT || bytes > byteLimit) {
+      const oldest = cache.keys().next().value;
+      bytes -= cache.get(oldest).length;
+      cache.delete(oldest);
+    }
+  }
 
   if (cacheFile) {
     try {
-      const stored = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-      if (stored && Date.now() - stored.savedAt < CACHE_TTL_MS && stored.icons) {
-        savedAt = stored.savedAt;
-        for (const [key, url] of Object.entries(stored.icons)) {
-          if (typeof url === "string" && url.startsWith("data:image/")) cache.set(key, url);
+      if (fs.statSync(cacheFile).size <= byteLimit * 2) {
+        const stored = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+        if (Date.now() - stored.savedAt < CACHE_TTL_MS && stored.icons) {
+          savedAt = stored.savedAt;
+          for (const [key, url] of Object.entries(stored.icons)) {
+            if (validIcon(url)) remember(key, url);
+          }
         }
       }
-    } catch (_) { /* 第一次运行或文件损坏，从空缓存开始 */ }
+    } catch (_) { /* 缓存缺失或损坏时重新提取 */ }
   }
 
   function scheduleSave() {
     if (!cacheFile || saveTimer) return;
-    saveTimer = setTimeout(() => {
+    saveTimer = setTimeout(async () => {
       saveTimer = null;
-      const icons = {};
-      for (const [key, url] of cache) if (url) icons[key] = url;
-      const tmp = cacheFile + "." + process.pid + ".tmp";
-      fs.writeFile(tmp, JSON.stringify({ savedAt, icons }), (error) => {
-        if (error) return;
-        fs.rename(tmp, cacheFile, () => {});
-      });
+      try {
+        await fs.promises.mkdir(path.dirname(cacheFile), { recursive: true, mode: 0o700 });
+        const icons = Object.fromEntries([...cache].filter(([key]) => !key.startsWith("pid:")));
+        const tmp = cacheFile + "." + process.pid + ".tmp";
+        await fs.promises.writeFile(tmp, JSON.stringify({ savedAt, icons }), { mode: 0o600 });
+        await fs.promises.rename(tmp, cacheFile);
+      } catch (_) { /* 只读目录仍使用内存缓存 */ }
     }, 1500);
   }
 
-  // 图标是一批批到的，攒 300 毫秒通知一次，界面不用为每个图标重画一遍。
-  function notifyReady() {
-    if (readyTimer || typeof options.onReady !== "function") return;
-    readyTimer = setTimeout(() => {
-      readyTimer = null;
-      try { options.onReady(); } catch (_) {}
-    }, 300);
+  function miss(key, generic = false) {
+    const attempts = (failures.get(key)?.attempts || 0) + 1;
+    const delay = generic ? 600000 : [2000, 10000, 60000][Math.min(2, attempts - 1)];
+    failures.set(key, { attempts, until: Date.now() + delay });
+    if (failures.size > 4096) failures.delete(failures.keys().next().value);
+  }
+
+  function invalidate(key, url) {
+    if (!url || cache.get(key) !== url) return;
+    bytes -= url.length;
+    cache.delete(key);
+    ready.delete(key);
+    miss(key);
+    scheduleSave();
   }
 
   function store(key, url) {
-    cache.set(key, url || null);
-    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
-    if (url) { scheduleSave(); notifyReady(); }
+    if (!validIcon(url)) { miss(key); return; }
+    remember(key, url);
+    scheduleSave();
+    ready.set(key, url);
+    if (readyTimer) return;
+    readyTimer = setTimeout(() => {
+      readyTimer = null;
+      const entries = [...ready];
+      ready.clear();
+      options.onReady?.(entries);
+    }, 100);
+  }
+
+  async function extract(batch) {
+    if (platform === "linux") {
+      for (const [key, row] of batch) {
+        let url;
+        try { url = await linuxResolve(key, row); } catch (_) {}
+        store(key, url);
+      }
+      return;
+    }
+    const targets = [];
+    for (const [key, row] of batch) {
+      const url = platform === "win32" && appxIcon(row.path);
+      if (validIcon(url)) store(key, url);
+      else targets.push([key, row]);
+    }
+    if (!targets.length) return;
+    let pngs = [];
+    try {
+      pngs = platform === "darwin"
+        ? await macIcons(targets.map(([key]) => key))
+        : await options.winIcons?.(targets.map(([, row]) => row.path)) || [];
+    } catch (_) { /* 单批失败，尝试宿主接口或在后续采样重试 */ }
+    for (const [i, [key, row]] of targets.entries()) {
+      if (platform === "darwin" && pngs?.[i] === null && !key.endsWith(".app")) {
+        miss(key, true);
+        continue;
+      }
+      let url = pngs?.[i] ? "data:image/png;base64," + pngs[i] : "";
+      if (!validIcon(url) && (platform === "win32" || key.endsWith(".app"))) {
+        try { url = options.fileIcon?.(platform === "win32" ? row.path : key) || ""; } catch (_) {}
+      }
+      store(key, url);
+    }
   }
 
   async function pump() {
-    if (pumping) return;
     pumping = true;
     try {
       while (queue.size) {
-        if (platform === "win32") {
-          const batch = [...queue.entries()].slice(0, 6);
-          for (const [key] of batch) queue.delete(key);
-          const viaWorker = [];
-          for (const [key, row] of batch) {
-            const url = appxIcon(row.path);
-            if (url) store(key, url); else viaWorker.push([key, row]);
-          }
-          if (viaWorker.length && options.winIcons) {
-            let pngs = [];
-            try { pngs = await options.winIcons(viaWorker.map(([, row]) => row.path)); } catch (_) { pngs = []; }
-            viaWorker.forEach(([key], i) => store(key, pngs[i] ? "data:image/png;base64," + pngs[i] : null));
-          } else {
-            for (const [key] of viaWorker) store(key, null);
-          }
-        } else if (platform === "darwin") {
-          const batch = [...queue.keys()].slice(0, 8);
-          for (const key of batch) queue.delete(key);
-          let pngs = [];
-          try { pngs = await macIcons(batch); } catch (_) { pngs = []; }
-          batch.forEach((key, i) => store(key, pngs[i] ? "data:image/png;base64," + pngs[i] : null));
-        } else {
-          const batch = [...queue.entries()].slice(0, 8);
-          for (const [key, row] of batch) {
-            queue.delete(key);
-            let url = null;
-            try { url = linuxResolve(key, row); } catch (_) {}
-            store(key, url);
-          }
-          // 读文件是同步的，每批让一次事件循环，界面不卡。
-          await new Promise((resolve) => setTimeout(resolve, 0));
+        // 在途项保留到提取结束，避免轮询、切换分类时重复入队。
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const batch = [];
+        for (const entry of queue) {
+          batch.push(entry);
+          if (batch.length === 8) break;
         }
+        try { await extract(batch); }
+        finally { for (const [key] of batch) queue.delete(key); }
       }
-    } finally {
-      pumping = false;
-    }
+    } finally { pumping = false; }
   }
 
-  /** 同步：有缓存的行立刻带上 iconUrl，没缓存的排队后台取。从不等待。 */
   function attach(rows) {
-    for (const row of rows) {
+    // 同一批优先处理应用包，避免命令行程序延迟首屏应用图标。
+    const deferred = [];
+    const result = rows.map(row => {
       const key = iconKeyFor(platform, row);
-      if (!key) continue;
-      if (cache.has(key)) {
-        const url = cache.get(key);
-        if (url) row.iconUrl = url;
-      } else if (!queue.has(key)) {
-        queue.set(key, { path: row.path, name: row.name });
+      if (!key) return row;
+      const iconUrl = cache.get(key);
+      if (!iconUrl && !queue.has(key) && !(failures.get(key)?.until > Date.now())) {
+        const source = { path: row.path, name: row.name };
+        if (platform === "darwin" && !key.endsWith(".app")) deferred.push([key, source]);
+        else queue.set(key, source);
       }
-    }
-    if (queue.size) void pump();
-    return rows;
+      return { ...row, iconKey: key, iconUrl };
+    });
+    for (const [key, source] of deferred) queue.set(key, source);
+    if (!pumping && queue.size) void pump();
+    return result;
   }
 
-  return { attach, pending: () => queue.size + (pumping ? 1 : 0) };
+  return { attach, invalidate, pending: () => queue.size };
 }
 
 module.exports = {
