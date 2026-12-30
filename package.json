@@ -1,7 +1,7 @@
 {
   "name": "prockill",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "type": "module",
   "description": "鹅的监控 — uTools 进程管理插件",
