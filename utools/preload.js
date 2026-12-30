@@ -263,6 +263,8 @@ function merge(raw) {
       procs: g.members.length,
       cpu: Math.round(totalCpu * 10) / 10, mem: totalMem,
       pid: main.pid, path: g.bundle || main.exe,
+      ...(IS_MAC && !g.bundle.startsWith("/") && main.startedAt
+        ? { iconStart: Math.floor(Date.parse(main.startedAt) / 1000) } : {}),
       commandLine: redactCommandLine(main.commandLine || ""),
       helpers, sys: g.sys || undefined, systemOwned: g.systemOwned || undefined, allPids,
     });

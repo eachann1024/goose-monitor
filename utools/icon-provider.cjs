@@ -49,13 +49,26 @@ function run(argv) {
   const out = [];
   for (const file of argv) {
     try {
-      const image = $.NSWorkspace.sharedWorkspace.iconForFile(file);
+      let target = file;
+      if (file.startsWith('pid:')) {
+        const parts = file.split(':');
+        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(parts[1]));
+        if (!app || Math.floor(app.launchDate.timeIntervalSince1970) !== Number(parts[2])) {
+          out.push(''); continue;
+        }
+        target = ObjC.unwrap(app.bundleURL.path);
+        if (!target) { out.push(''); continue; }
+      }
+      const image = $.NSWorkspace.sharedWorkspace.iconForFile(target);
       const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, 64, 64, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0);
       rep.setSize($.NSMakeSize(64, 64));
       $.NSGraphicsContext.saveGraphicsState;
-      $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
-      image.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, 64, 64), $.NSZeroRect, $.NSCompositingOperationCopy, 1.0);
-      $.NSGraphicsContext.restoreGraphicsState;
+      try {
+        $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+        image.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, 64, 64), $.NSZeroRect, $.NSCompositingOperationCopy, 1.0);
+      } finally {
+        $.NSGraphicsContext.restoreGraphicsState;
+      }
       out.push(ObjC.unwrap(rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).base64EncodedStringWithOptions(0)));
     } catch (error) {
       out.push('');
@@ -64,16 +77,25 @@ function run(argv) {
   return JSON.stringify(out);
 }`;
 
-/** 给一批应用包路径，按顺序还回 PNG 的 base64；取不到的位置是空串。 */
+/** 按顺序返回 PNG 的 base64，通用图标和缺失路径用 null，提取异常用空串。 */
 async function macIcons(bundles) {
-  const existing = bundles.map((bundle) => fs.existsSync(bundle));
+  const existing = await Promise.all(bundles.map(async bundle => {
+    if (bundle.startsWith("pid:")) return true;
+    try { await fs.promises.access(bundle); return true; } catch (_) { return false; }
+  }));
   const targets = bundles.filter((_, i) => existing[i]);
   let pngs = [];
   if (targets.length) {
-    pngs = JSON.parse(await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_ICON_JXA, ...targets]));
+    pngs = JSON.parse(await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_ICON_JXA, "/bin/sh", ...targets]));
   }
+  // 用本机 /bin/sh 的图标识别系统统一的可执行文件图标。
+  const generic = pngs.shift();
   let next = 0;
-  return bundles.map((_, i) => (existing[i] ? pngs[next++] || "" : ""));
+  return bundles.map((_, i) => {
+    if (!existing[i]) return null;
+    const png = pngs[next++];
+    return png && png === generic ? null : png;
+  });
 }
 
 /* ---------------- Windows ---------------- */
@@ -230,8 +252,17 @@ function createLinuxResolver(dataDirs = linuxDataDirs(), home = os.homedir()) {
 
 /* ---------------- 缓存与后台队列 ---------------- */
 function iconKeyFor(platform, row) {
-  const p = String((row && row.path) || "");
-  if (platform === "darwin") return bundleRootMac(p);
+  if (!row) return null;
+  const p = String(row.path || "");
+  if (platform === "darwin") {
+    if (p.startsWith("/") && !p.startsWith("//")) {
+      const bundle = bundleRootMac(p);
+      if (bundle) return bundle;
+      if (!row.sys) return p;
+    }
+    if (row.pid > 1 && row.iconStart) return "pid:" + row.pid + ":" + row.iconStart;
+    return null;
+  }
   if (platform === "win32") return /^[A-Za-z]:\\.+\.exe$/i.test(p) ? p.toLowerCase() : null;
   return p || (row && row.name) || null;
 }
