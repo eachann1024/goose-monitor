@@ -102,8 +102,9 @@ function isGraphicalApp(exe) {
    三个系统的取法都在 icon-provider.cjs。列表从不等图标：有缓存的立刻贴上，没缓存的后台取，
    取到后通过 window.__prockillIconsReady 批量更新匹配行的图标。 */
 const { createIconProvider } = require("./icon-provider.cjs");
-const { winWorker, parseProcs, createCpuTracker } = require("./win-worker.cjs");
+const { createWinWorker, winWorker, parseProcs, createCpuTracker } = require("./win-worker.cjs");
 
+const iconWorker = IS_WIN ? createWinWorker() : null;
 const iconProvider = createIconProvider({
   fileIcon: file => window.utools?.getFileIcon?.(file),
   onReady: entries => {
@@ -111,7 +112,7 @@ const iconProvider = createIconProvider({
   },
   winIcons: async (files) => {
     const payload = Buffer.from(JSON.stringify(files), "utf8").toString("base64");
-    return JSON.parse(await winWorker().request("icons", payload, 20000));
+    return JSON.parse(await iconWorker.request("icons", payload, 20000));
   },
 });
 

@@ -21,12 +21,11 @@ function run(cmd, args) {
   });
 }
 
-function fileDataUrl(file) {
+function pngDataUrl(file, fsImpl = fs) {
   try {
-    const stat = fs.statSync(file);
+    const stat = fsImpl.statSync(file);
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_ICON_BYTES) return null;
-    const mime = /\.svgz?$/i.test(file) ? "image/svg+xml" : "image/png";
-    return "data:" + mime + ";base64," + fs.readFileSync(file).toString("base64");
+    return "data:image/png;base64," + fsImpl.readFileSync(file).toString("base64");
   } catch (_) {
     return null;
   }
@@ -115,25 +114,24 @@ function appxIcon(exe, fsImpl = fs) {
     }
     if (!manifest) return null;
     const xml = fsImpl.readFileSync(manifest, "utf8");
-    const exeName = path.win32.basename(exe).toLowerCase();
+    const relative = path.win32.relative(dir, exe).toLowerCase();
     let logo = "";
     // 一个包里可以有多个应用，优先取 exe 对得上的那一个。
     for (const block of xml.split(/<Application\b/i).slice(1)) {
       const found = block.match(/Square44x44Logo="([^"]+)"/i);
       if (!found) continue;
-      if (!logo) logo = found[1];
       const executable = block.match(/\bExecutable="([^"]+)"/i);
-      if (executable && path.win32.basename(executable[1]).toLowerCase() === exeName) { logo = found[1]; break; }
+      if (executable && path.win32.normalize(executable[1]).toLowerCase() === relative) { logo = found[1]; break; }
     }
-    if (!logo) return null;
+    if (!logo || path.win32.isAbsolute(logo) || logo.split(/[\\/]/).includes("..") || !/\.png$/i.test(logo)) return null;
     const logoPath = path.win32.join(dir, logo);
     const ext = path.win32.extname(logoPath);
     const stem = logoPath.slice(0, logoPath.length - ext.length);
     for (const variant of APPX_VARIANTS) {
       const file = variant ? stem + "." + variant + ext : logoPath;
       if (!fsImpl.existsSync(file)) continue;
-      const url = fileDataUrl(file);
-      if (url) return url;
+      const url = pngDataUrl(file, fsImpl);
+      if (validIcon(url)) return url;
     }
   } catch (_) { /* 目录没权限读，或清单格式意外，交给 exe 图标兜底 */ }
   return null;
