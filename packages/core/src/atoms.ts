@@ -11,7 +11,30 @@ export function appIconKind(app: AppRow): AppIconKind {
   return app.systemOwned || app.sys ? "system" : "application";
 }
 
-/** 应用图标：优先真实图标，否则使用统一的系统/通用应用 SVG。 */
+// 同一程序在切换分类、刷新或重启后保持相同颜色。
+const iconColors = ["#366bc2", "#007e78", "#7952bb", "#b4496a", "#ad571c", "#507238", "#4d6092"];
+
+function fallbackIcon(app: AppRow, size: number): HTMLElement {
+  const mark = document.createElement("span");
+  let hash = 0;
+  for (const c of app.identity || app.path || app.name) hash = (hash * 31 + c.charCodeAt(0)) | 0;
+  Object.assign(mark.style, {
+    display: "grid", placeItems: "center", width: "100%", height: "100%",
+    color: "white", background: iconColors[Math.abs(hash) % iconColors.length],
+    font: `600 ${Math.round(size * 0.61)}px/1 system-ui`,
+  });
+  const name = app.name.replace(/\.exe$/i, "");
+  if (app.sys || app.systemOwned) {
+    mark.appendChild(icon("settings", Math.round(size * 0.76)));
+  } else if (/^(?:bash|zsh|fish|sh|cmd|pwsh|powershell|terminal)$/i.test(name)) {
+    mark.textContent = ">_";
+  } else {
+    mark.textContent = name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase().slice(0, 2) || "•";
+  }
+  return mark;
+}
+
+/** 图片解码成功后再替换本地标记，加载失败也不露出破图。 */
 export function appIcon(app: AppRow, size = 28, radius?: number): HTMLElement {
   const r = radius != null ? radius : Math.round(size * 0.26);
   const el = document.createElement("span");
@@ -27,28 +50,27 @@ export function appIcon(app: AppRow, size = 28, radius?: number): HTMLElement {
     overflow: "hidden",
   } as Partial<CSSStyleDeclaration>);
 
-  const kind = appIconKind(app);
-  el.setAttribute("data-icon-kind", kind);
-  if (kind === "real") {
-    const img = document.createElement("img");
-    img.src = app.iconUrl!;
-    img.alt = app.name;
-    Object.assign(img.style, {
-      width: "100%", height: "100%", objectFit: "cover", display: "block",
-    } as Partial<CSSStyleDeclaration>);
-    el.appendChild(img);
-    return el;
-  }
-
-  const isSystem = kind === "system";
-  Object.assign(el.style, {
-    background: "var(--app-icon-bg)",
-    border: "1px solid var(--app-icon-border)",
-    color: "var(--app-icon-fg)",
-  } as Partial<CSSStyleDeclaration>);
-  el.title = isSystem ? "系统应用或进程" : "应用或进程";
+  const system = app.systemOwned || app.sys;
+  el.dataset.iconKind = system ? "system" : "application";
+  el.title = system ? "系统应用或进程" : "应用或进程";
   el.setAttribute("aria-hidden", "true");
-  el.appendChild(icon(isSystem ? "settings" : "app-window", Math.max(12, Math.round(size * 0.62))));
+  el.appendChild(fallbackIcon(app, size));
+
+  const url = app.iconUrl;
+  if (url && /^data:image\/(?:png|svg\+xml);base64,/i.test(url)) {
+    const img = document.createElement("img");
+    img.alt = app.name;
+    Object.assign(img.style, { width: "100%", height: "100%", objectFit: "contain", display: "block" });
+    img.onload = () => {
+      el.dataset.iconKind = appIconKind(app);
+      el.title = app.name;
+      el.replaceChildren(img);
+    };
+    img.onerror = () => {
+      if (app.iconKey) window.gooseMonitor?.invalidateIcon?.(app.iconKey, url);
+    };
+    img.src = url;
+  }
   return el;
 }
 
