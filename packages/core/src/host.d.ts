@@ -4,7 +4,6 @@ import type {
   GpuCapability,
   GpuSnapshot,
   GuiSnapshot,
-  KillOptions,
   KillResult,
   NetworkSnapshot,
   RuntimePlatform,
@@ -51,7 +50,7 @@ export interface GooseMonitorApi {
   invalidateIcon?(key: string, url: string): void;
   listProcesses(category: string): Promise<AppRow[]>;
   getCachedProcesses?(category: string): AppRow[] | null;
-  killProcess(id: string, snapshotToken: string, pids: number[], options?: KillOptions): Promise<KillResult>;
+  killProcess(id: string, snapshotToken: string, pids: number[]): Promise<KillResult>;
   getRuntimePlatform(): RuntimePlatform;
   getOsVersion?: () => string;
   getArch?: () => string;

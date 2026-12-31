@@ -9,7 +9,7 @@
 import "./styles_guard";
 import "../styles/cat-menu.css";
 import { detectBridge, usesEmbeddedSearch, type PlatformBridge } from "./bridge";
-import type { AppRow, Category, CategoryId, GpuAppUsage, NetworkAppUsage } from "./types";
+import type { AppRow, Category, CategoryId, GpuAppUsage, NetworkAppUsage, RestartSource } from "./types";
 import { layoutForCat, metricHdrLabel, type MetricCol } from "./category-layout";
 import {
   visibleCategories,
@@ -30,6 +30,7 @@ import {
   formatListenPorts,
   isModKey,
   rowMatchesQuery,
+  matchesOnlyHelper,
   rowSearchScore,
   searchHighlightQuery,
   moveSelection,
@@ -46,22 +47,20 @@ import {
   normalizeListKey,
   isHostSearchListKey,
   isHostExpandListKey,
-  resolveKillTarget,
-  hostEnterShouldKill,
   centeredSelectionScroll,
   parseCategoryOrder,
   applyCategoryOrder,
   mergeVisibleCategoryOrder,
   parseHiddenCategories,
   serializeHiddenCategories,
-  getProcessKillLevel,
-  PRIVACY_POLICY_URL,
+  isCriticalProcess,
   type ProcessSortKey,
   type ProcessSortDir,
 } from "./shared";
 import { icon } from "./icons";
 import { buildFeedbackPage, mountFeedback, type FeedbackPageRefs } from "./feedback";
 import { appIcon, kbd, h, highlight } from "./atoms";
+import { denyKillFx, dropLeavingRows, isLeavingRow, startKillFx, type KillFxTarget } from "./kill-fx";
 import {
   SHOW_PID_PREF_KEY,
   SHOW_PORTS_PREF_KEY,
@@ -84,9 +83,6 @@ import {
 import {
   flush,
   initTelemetry,
-  needsTelemetryConsent,
-  setTelemetryEnabled,
-  TELEMETRY_DISCLOSURE,
   track,
 } from "./telemetry";
 
@@ -179,7 +175,14 @@ function setHighlightedText(el: HTMLElement, text: string, query: string, queryC
 type RowFocusAction = "expand";
 interface RowFocusSnapshot { key: string; appId: string | null; action: RowFocusAction }
 
+const INTERACTIVE_SELECTOR = "input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']";
+
+type RestartParent = Extract<RestartSource, { parent: unknown }>["parent"];
+
 class ProcKillApp {
+  private locating?: RestartParent;
+  // undefined 允许普通选择回退，null 在重启后等待用户明确选择。
+  private locatedKey?: string | null;
   private bridge: PlatformBridge;
   private supportedCategories: Category[] = [];
   private hiddenCategories = new Set<CategoryId>();
@@ -199,21 +202,15 @@ class ProcKillApp {
   private selectionFallbackIndex = 0;
   private safeCaretNav = false;
   private loadSeq = 0;
-  // 刚 kill 掉的进程组 id → 遮罩到期时间（performance.now ms）。
-  // 防两类“复活”：① kill 时已在途的 list 响应整包写回；② 真实后端进程退出有延迟，
-  // 下一两次刷新仍可能列出它。在落列表前过滤掉这些 id，短时遮罩后自动失效。
+  // 仅过滤已结束的快照，同组重启或 PID 复用后立即显示新实例。
   private recentlyKilled = new Map<string, number>();
   private static readonly KILL_MASK_MS = 4000;
   private killingId: string | null = null;
-  private consentModal!: {
-    backdrop: HTMLElement;
-    declineBtn: HTMLButtonElement;
-    acceptBtn: HTMLButtonElement;
-  };
   private static readonly NETWORK_CADENCE_MS = 5000;
 
   // ---- 持久骨架节点引用（mount 后填充，永不为 null）----
   private win!: HTMLElement;
+  private liveEl!: HTMLElement;
   private closeHint!: HTMLButtonElement;
   private closeHintKbd!: HTMLElement;
   private closeHintText!: Text;
@@ -292,6 +289,7 @@ class ProcKillApp {
     } catch { /* ignore */ }
     initTelemetry({
       project: "monitor",
+      defaultEnabled: this.isUtools,
       version: __APP_VERSION__,
       theme: () => this.s.theme,
       osVersion: () => this.bridge.getOsVersion?.() ?? "",
@@ -445,6 +443,7 @@ class ProcKillApp {
 
   private stopPolling(): void {
     ++this.loadSeq;
+    this.locating = undefined;
     if (this.refreshTimer !== null) {
       window.clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
@@ -502,6 +501,39 @@ class ProcKillApp {
     const sampleStart = performance.now();
     let appliedCurrentCat = false;
     try {
+      const parent = this.locating;
+      if (parent) {
+        try {
+          const rows = await this.bridge.listProcesses("all");
+          if (seq !== this.loadSeq || parent !== this.locating || !this.canRefresh) return;
+          const source = rows.find(r => r.id === parent.id && r.snapshotToken === parent.snapshotToken &&
+            r.allPids?.includes(parent.pid));
+          if (!source) {
+            this.killNotice("父应用已退出或快照已变化，未定位", "error");
+            return;
+          }
+          this.setQuery("");
+          this.applyCategory("all");
+          this.s.list = rows;
+          this.s.loading = false;
+          this.s.loadError = null;
+          this.invalidateVisible();
+          this.locatedKey = this.s.selectedKey = processSelectionKey(source);
+          this.update();
+          this.scroll.focus({ preventScroll: true });
+          const ref = this.rows.get(source.id);
+          if (ref) this.scrollToSelection(ref.row, 1);
+          this.killNotice(`已定位「${source.name}」。如需退出，请点击关闭按钮`, "success");
+          if (this.isUtools) {
+            try { window.utools?.setSubInputValue?.(""); } catch { /* 宿主输入框可能不可用 */ }
+          }
+        } catch {
+          if (parent === this.locating) this.killNotice("无法核实父应用，请刷新后重试", "error");
+        } finally {
+          if (parent === this.locating) this.locating = undefined;
+        }
+        return;
+      }
       let list: AppRow[];
       let allForGui: AppRow[] | null = null;
       let networkApps: NetworkAppUsage[] | undefined;
@@ -582,31 +614,61 @@ class ProcKillApp {
   }
 
   // ---------- 进程动作 ----------
-  private async doKill(app: AppRow, allowSystem = false): Promise<void> {
+  private killFxTarget(ref: RowRefs): KillFxTarget {
+    return {
+      wrap: ref.wrap, icon: ref.iconHolder, nameCol: ref.nameCol,
+      values: [ref.procVal, ref.cpuVal, ref.memVal, ref.gpuVal, ref.downloadVal, ref.uploadVal],
+    };
+  }
+
+  private async doKill(app: AppRow): Promise<void> {
     if (this.killingId) return;
     this.rememberSelectionIndex();
+    this.locating = undefined;
+    this.locatedKey = undefined;
     this.killingId = app.id;
+    ++this.loadSeq;
+    this.hideKillNotice();
+    this.announce(`正在关闭「${app.name}」`);
     this.update();
+    const ref = this.rows.get(app.id);
+    ref?.wrap.scrollIntoView({ block: "nearest" });
+    const fx = ref && startKillFx(this.killFxTarget(ref));
     try {
-      const res = await this.bridge.killProcess(app, allowSystem ? { allowSystem: true } : undefined);
+      const res = await this.bridge.killProcess(app);
       if (res.ok) {
-        // ① 让所有在途 load/polling 响应失效（它们仍含被 kill 的进程，回来会整包写回使其复活）
-        ++this.loadSeq;
-        // ② 短时遮罩该 id：真实后端进程退出有延迟，接下来一两次刷新仍可能列出它
-        this.recentlyKilled.set(app.id, performance.now() + ProcKillApp.KILL_MASK_MS);
-        this.s.list = this.s.list.filter((a) => a.id !== app.id);
-        this.s.expanded.delete(app.id);
+        // 残影脱离复用表，随后的刷新不会再更新或缓存它。
+        const left = fx?.leave() ?? false;
+        if (left) this.rows.delete(app.id);
+        const key = processSelectionKey(app);
+        this.recentlyKilled.set(key, performance.now() + ProcKillApp.KILL_MASK_MS);
+        this.s.list = this.s.list.filter((row) => processSelectionKey(row) !== key);
+        if (!this.s.list.some((row) => row.id === app.id)) this.s.expanded.delete(app.id);
+        if (res.restarts?.length) {
+          this.locatedKey = null;
+          const details = res.restarts.map(r => `新 PID ${r.pid}，` + ("parent" in r
+            ? `父应用「${r.parent.name}」(PID ${r.parent.pid})` : `托管服务 ${r.service}`));
+          const first = res.restarts[0];
+          this.killNotice(`「${app.name}」原实例已退出。${details.join("；")}`, "restart",
+            "parent" in first ? first.parent : undefined);
+        } else if (left) this.announce(`已关闭「${app.name}」`);
+        // 等待期间切走分类或页面，看不到行内动效时才用提示补上结果。
+        else this.killNotice(`已关闭「${app.name}」`, "success");
         this.invalidateVisible();
-        if (this.s.selectedKey === processSelectionKey(app)) this.s.selectedKey = null;
+        if (this.s.selectedKey === key) this.s.selectedKey = null;
       } else {
-        this.toast(`结束失败：${res.error || "权限不足或进程已退出"}`);
+        fx?.fail("关闭失败");
+        this.killNotice(`关闭「${app.name}」失败：${res.error?.trim() || "进程服务未返回原因"}`, "error");
       }
     } catch (error) {
       console.error("[ProcKill] kill failed", error);
-      this.toast("结束失败：无法连接进程服务，请刷新后重试");
+      fx?.fail("关闭失败");
+      const reason = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+      this.killNotice(`关闭「${app.name}」失败：${reason.trim() || "无法连接进程服务，请刷新后重试"}`, "error");
     } finally {
       this.killingId = null;
       this.update();
+      this.requestRefresh();
     }
   }
 
@@ -614,27 +676,33 @@ class ProcKillApp {
   private maskKilled(list: AppRow[]): AppRow[] {
     if (this.recentlyKilled.size === 0) return list;
     const now = performance.now();
-    for (const [id, until] of this.recentlyKilled) {
-      if (now >= until) this.recentlyKilled.delete(id);
+    for (const [key, until] of this.recentlyKilled) {
+      if (now >= until) this.recentlyKilled.delete(key);
     }
     if (this.recentlyKilled.size === 0) return list;
-    return list.filter((a) => !this.recentlyKilled.has(a.id));
+    return list.filter((a) => !this.recentlyKilled.has(processSelectionKey(a)));
   }
 
-  /** 不弹确认，直接结束；关键进程拒绝，系统进程需组合键触发。 */
-  private tryKill(app: AppRow | null, allowSystem = false): void {
-    if (!app || this.killingId) return;
-    const level = getProcessKillLevel(app);
-    if (level === "forbidden") {
-      this.toast("受保护的系统关键进程，禁止结束");
+  private closeReason(app: AppRow): string | undefined {
+    if (app.closeBlocked) return app.closeBlocked;
+    if (isCriticalProcess(app)) return "受保护的系统关键进程";
+    const { query, showPid, showPorts, cat } = this.s;
+    if (matchesOnlyHelper(app, query, { showPid, showPorts: portsVisibleOnPage(showPorts, cat) })) {
+      return "仅匹配子进程，请清空搜索或搜索父应用后再关闭";
+    }
+  }
+
+  /** 不弹确认，直接结束。系统应用与普通应用一致，仅拒绝关键进程和无法关闭的快照。 */
+  private tryKill(app: AppRow | null): void {
+    if (!app || this.killingId || this.locating) return;
+    const reason = this.closeReason(app);
+    if (reason) {
+      const ref = this.rows.get(app.id);
+      if (ref) denyKillFx(this.killFxTarget(ref), "不可关闭");
+      this.killNotice(`无法关闭「${app.name}」：${reason}`, "error");
       return;
     }
-    if (level === "system" && !allowSystem) {
-      const combo = this.bridge.runtimePlatform === "mac" ? "⌘↩" : "Ctrl+Enter";
-      this.toast(`系统进程请按 ${combo} 结束`);
-      return;
-    }
-    void this.doKill(app, level === "system");
+    void this.doKill(app);
   }
 
   private toggleExpand(app: AppRow | null): void {
@@ -706,8 +774,11 @@ class ProcKillApp {
   }
 
   private setQuery(query: string): void {
+    this.locatedKey = undefined;
+    this.locating = undefined;
     this.safeCaretNav = false;
     this.selectionFallbackIndex = 0;
+    if (this.scroll) dropLeavingRows(this.scroll);
     // 搜索结果变化后默认选中第一条，避免沿用仍然命中的旧选中项。
     this.s.selectedKey = null;
     this.s.query = restoreQuery(query);
@@ -764,8 +835,18 @@ class ProcKillApp {
   private setCat(cat: CategoryId): void {
     this.safeCaretNav = false;
     if (cat === this.s.cat || !this.categories.some((category) => category.id === cat)) return;
+    this.locating = undefined;
+    this.locatedKey = undefined;
+    this.applyCategory(cat);
+    this.primeFromCache();
+    this.update();
+    this.requestCategoryRefresh();
+  }
+
+  private applyCategory(cat: CategoryId): void {
     // 在改 DOM 前归零滚动位置，避免 update() 后写入 scrollTop 触发同步强制回流。
     if (this.scroll && this.scroll.scrollTop !== 0) this.scroll.scrollTop = 0;
+    if (this.scroll) dropLeavingRows(this.scroll);
     this.s.cat = cat;
     this.applySortForCategory(cat);
     this.bridge.setPref(CATEGORY_PREF_KEY, cat);
@@ -774,14 +855,11 @@ class ProcKillApp {
     this.selectionFallbackIndex = 0;
     this.s.loading = true;
     this.s.loadError = null;
-    // 清掉旧分类数据后立刻尝试用缓存填充新分类；不调用 clearAllRows，由 updateList 直接复用已有行 DOM。
+    // 切换分类时保留可复用的行 DOM，定位路径只填入刚核实的列表。
     this.s.list = [];
     this.invalidateVisible();
     this.s.networkUsage.clear();
     this.s.gpuUsage.clear();
-    this.primeFromCache();
-    this.update();
-    this.requestCategoryRefresh();
   }
 
   private cycleCategory(direction: 1 | -1): void {
@@ -798,6 +876,43 @@ class ProcKillApp {
     this.setQuery(query);
     this.update();
     if (focus && !this.isUtools) window.setTimeout(() => this.searchInput?.focus(), 0);
+  }
+
+  private killNoticeTimer?: number;
+
+  /** 行内动效的读屏播报，不显示在界面上。 */
+  private announce(message: string): void {
+    this.liveEl.textContent = message;
+  }
+
+  private hideKillNotice(): void {
+    window.clearTimeout(this.killNoticeTimer);
+    const notice = document.getElementById("pk-kill-notice");
+    if (notice) notice.hidden = true;
+  }
+
+  private killNotice(message: string, state: "success" | "error" | "restart", parent?: RestartParent): void {
+    let notice = document.getElementById("pk-kill-notice");
+    if (!notice) {
+      notice = h("div", { attrs: { id: "pk-kill-notice", role: "status", "aria-atomic": "true" } });
+      this.win.appendChild(notice);
+    }
+    window.clearTimeout(this.killNoticeTimer);
+    notice.dataset.state = state;
+    notice.textContent = message;
+    notice.hidden = false;
+    if (parent?.id && parent.snapshotToken) {
+      const button = h("button", { attrs: { type: "button" }, text: "定位父应用",
+        on: { click: () => {
+          if (!this.canRefresh || this.killingId || this.locating || notice.hidden || !notice.contains(button)) return;
+          this.stopPolling();
+          this.locating = parent;
+          if (!this.refreshInFlight) void this.load();
+        } },
+      });
+      notice.appendChild(button);
+    }
+    this.killNoticeTimer = window.setTimeout(() => { notice.hidden = true; }, state === "restart" ? 12000 : state === "error" ? 6000 : 2600);
   }
 
   private toast(msg: string): void {
@@ -850,12 +965,48 @@ class ProcKillApp {
     ae.blur();
   }
 
+  private lastHostEnter = -Infinity;
+
+  private handleEnter(event?: KeyboardEvent): void {
+    // 同一按键可能同时经宿主回调、转发 keydown 和旧命令到达，甚至在关闭完成后才到。
+    if (this.isUtools) {
+      const now = performance.now();
+      // 部分宿主回调不带 repeat 标志，覆盖长按首次重复前的等待时间。
+      const interval = typeof event?.repeat === "boolean" ? 120 : 650;
+      const duplicate = now - this.lastHostEnter < interval;
+      this.lastHostEnter = now;
+      if (duplicate) return;
+    }
+    const focused = document.activeElement;
+    if (document.hasFocus() && focused !== this.searchInput && focused?.closest(INTERACTIVE_SELECTOR)) return;
+    if (this.locating || this.locatedKey !== undefined) return;
+    if (!this.canRefresh || this.s.loading || this.s.loadError || this.safeCaretNav ||
+        this.cancelTabDrag || (this.catMenuEl && !this.catMenuEl.hidden)) return;
+    if (event && (event.repeat || event.isComposing || event.keyCode === 229 ||
+        event.altKey || event.shiftKey || event.ctrlKey || event.metaKey)) return;
+    this.tryKill(this.selApp);
+  }
+
   private installKeys(): void {
     window.addEventListener("keydown", (e) => {
-      if (e.isComposing || (e as KeyboardEvent & { keyCode?: number }).keyCode === 229) return;
+      const key = normalizeListKey(e.key);
+      const hostForwarded = this.isUtools && !document.hasFocus();
+      const composing = e.isComposing || e.keyCode === 229;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const interactive = target?.closest(INTERACTIVE_SELECTOR);
+      if (this.s.page === "list" && key === "Enter") {
+        if (!shouldTriggerKill(key, target === this.searchInput ? "search" : interactive ? "interactive" : "list")) {
+          if (target === this.closeHint && (e.repeat || composing || e.altKey || e.shiftKey || e.ctrlKey || e.metaKey)) e.preventDefault();
+          if (this.isUtools) this.lastHostEnter = performance.now();
+          return;
+        }
+        if (!composing) e.preventDefault();
+        this.handleEnter(e);
+        return;
+      }
+      if (composing) return;
       const mod = isModKey(e);
       const s = this.s;
-      const key = normalizeListKey(e.key);
       if (this.cancelTabDrag && key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -866,22 +1017,6 @@ class ProcKillApp {
         e.preventDefault();
         e.stopPropagation();
         this.closeCatMenu();
-        return;
-      }
-      // 首次遥测告知弹窗打开时，拦截所有列表快捷键
-      if (this.consentModal && !this.consentModal.backdrop.hidden) {
-        if (key === "Escape") {
-          e.preventDefault();
-          this.consentModal.declineBtn.click();
-        } else if (key === "Enter") {
-          if (document.activeElement === this.consentModal.declineBtn) {
-            e.preventDefault();
-            this.consentModal.declineBtn.click();
-          } else if (document.activeElement?.tagName !== "A") {
-            e.preventDefault();
-            this.consentModal.acceptBtn.click();
-          }
-        }
         return;
       }
       if (s.page === "settings" || s.page === "feedback") {
@@ -898,21 +1033,10 @@ class ProcKillApp {
         this.cycleCategory(e.shiftKey ? -1 : 1);
         return;
       }
-      // 搜索框保留普通输入/左右键（有文字时），空查询时将左右键交给列表；回车只做搜索确认，绝不触发结束。
-      const target = e.target instanceof HTMLElement ? e.target : null;
+      // 有文字时保留光标移动，空查询时左右键展开或收起。
       const hostSearchList = this.isUtools && isHostSearchListKey(e.key);
-      const hostForwarded = this.isUtools && !document.hasFocus();
       const plainKey = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
-      if (hostForwarded && key === "Enter") {
-        e.preventDefault();
-        return;
-      }
       if (target === this.searchInput) {
-        if (key === "Enter") {
-          e.preventDefault();
-          this.update();
-          return;
-        }
         const action = searchInputKeyAction(e.key, this.searchInput.value.length === 0);
         if (action === "clear") {
           e.preventDefault();
@@ -921,7 +1045,7 @@ class ProcKillApp {
           return;
         }
         if (action === "native") return;
-      } else if (target?.closest("input, textarea, select, button, a, [contenteditable]:not([contenteditable='false']), [role='button'], [role='checkbox'], [role='tab'], [role='menuitem']")) {
+      } else if (target && interactive) {
         const isListControl = !!target.closest(".pk-list-head button, [data-row-action='expand']");
         const allowNav = plainKey && (key === "ArrowUp" || key === "ArrowDown") && (hostSearchList || isListControl);
         const allowHostExpand = this.isUtools && isHostExpandListKey(key) && !target.closest(hostForwarded ? "input, textarea, select, [contenteditable]:not([contenteditable='false'])" : "input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='tab']");
@@ -954,7 +1078,6 @@ class ProcKillApp {
         this.setSearch(s.query, true);
         return;
       }
-      const v = this.visible;
       if (key === "ArrowDown") {
         e.preventDefault();
         this.moveSel(1);
@@ -965,13 +1088,6 @@ class ProcKillApp {
         e.preventDefault();
         e.stopPropagation();
         this.setExpanded(this.selApp, key === "ArrowRight");
-      } else if (!e.repeat && (target === this.searchInput ? shouldTriggerKill(e.key, "search") : hostEnterShouldKill(e.key, "list", false))) {
-        if (this.safeCaretNav) {
-          e.preventDefault();
-          return;
-        }
-        e.preventDefault();
-        this.tryKill(resolveKillTarget(this.selApp, v), mod);
       } else if (e.key === "r" && mod) {
         e.preventDefault();
         if (!this.refreshInFlight) this.requestRefresh();
@@ -1001,6 +1117,7 @@ class ProcKillApp {
     };
     w.__prockillIconsReady = (entries: [string, string][]) => this.applyReadyIcons(entries);
     w.__prockillOut = () => {
+      this.lastHostEnter = -Infinity;
       this.stopPolling();
       void flush(true);
     };
@@ -1008,29 +1125,23 @@ class ProcKillApp {
     w.__prockillSubInput = (text: string) => {
       this.safeCaretNav = false;
       const q = typeof text === "string" ? text : "";
+      if (this.locatedKey !== undefined && q === this.s.query) return;
       this.blurPluginChrome();
       this.setQuery(q);
       this.update();
     };
-    // 宿主捕获回车 / 子输入框回车：结束当前选中，否则第一条可见行。
-    w.__prockillTryKill = () => {
-      if (this.s.page !== "list") return;
-      if (this.consentModal && !this.consentModal.backdrop.hidden) return;
-      this.tryKill(resolveKillTarget(this.selApp, this.visible));
-    };
+    w.__prockillTryKill = (event?: KeyboardEvent) => this.handleEnter(event);
     w.__prockillMoveSel = (delta: number) => {
-      if (this.consentModal && !this.consentModal.backdrop.hidden) return;
       this.moveSel(delta < 0 ? -1 : 1);
     };
-    // 宿主子输入框回车只做搜索确认，绝不触发结束；上下键移动选中；到达边缘转发的左右键展开/收起。
-    w.__prockillHostKey = (key: string) => {
+    // 宿主子输入框回车关闭选中项；上下键移动选中；到达边缘转发的左右键展开/收起。
+    w.__prockillHostKey = (key: string, event?: KeyboardEvent) => {
       const canExpand = isHostExpandListKey(key);
       if (!isHostSearchListKey(key) && !canExpand) return;
       if (this.s.page !== "list") return;
-      if (this.consentModal && !this.consentModal.backdrop.hidden) return;
       const normalized = normalizeListKey(key);
       if (normalized === "Enter") {
-        this.update();
+        this.handleEnter(event);
       } else if (normalized === "ArrowUp") this.moveSel(-1);
       else if (normalized === "ArrowDown") this.moveSel(1);
       else if (canExpand && normalized === "ArrowRight") this.setExpanded(this.selApp, true);
@@ -1057,6 +1168,8 @@ class ProcKillApp {
     const nextRef = this.rows.get(app.id);
     // 长按时逐步同步选择和结束目标，只更新涉及的两行。列表内容由刷新路径维护。
     if (next !== current) {
+      this.locating = undefined;
+      this.locatedKey = undefined;
       this.s.selectedKey = processSelectionKey(app);
       this.selectionFallbackIndex = next;
       const prevRef = current >= 0 ? this.rows.get(v[current].id) : undefined;
@@ -1093,6 +1206,8 @@ class ProcKillApp {
 
     this.win.appendChild(this.buildHeader());
     this.win.appendChild(this.buildMain());
+    this.liveEl = h("div", { className: "pk-sr-only", attrs: { role: "status" } });
+    this.win.appendChild(this.liveEl);
     this.settingsPage = buildSettingsPage(
       { showPid: this.s.showPid, showPorts: this.s.showPorts },
       () => this.setPage("list"),
@@ -1102,114 +1217,7 @@ class ProcKillApp {
     this.feedbackPage = buildFeedbackPage(() => this.setPage("list"), () => this.toast("已收到"));
     this.win.appendChild(this.feedbackPage.root);
 
-
-    this.consentModal = this.buildTelemetryConsentModal();
-    this.win.appendChild(this.consentModal.backdrop);
-
     this.root.appendChild(this.win);
-
-    if (needsTelemetryConsent()) {
-      this.consentModal.backdrop.hidden = false;
-      window.setTimeout(() => this.consentModal.acceptBtn.focus(), 0);
-    }
-  }
-
-  private buildTelemetryConsentModal(): {
-    backdrop: HTMLElement;
-    declineBtn: HTMLButtonElement;
-    acceptBtn: HTMLButtonElement;
-  } {
-    const titleId = "pk-telemetry-consent-title";
-    const closeWith = (enabled: boolean) => {
-      setTelemetryEnabled(enabled);
-      backdrop.hidden = true;
-    };
-    const declineBtn = h("button", {
-      className: "pk-button",
-      attrs: { type: "button" },
-      style: {
-        background: "transparent",
-        borderColor: "transparent",
-        color: "var(--fg-2)",
-      },
-      text: "不用了",
-      on: { click: () => closeWith(false) },
-    }) as HTMLButtonElement;
-    const acceptBtn = h("button", {
-      className: "pk-button pk-button--primary",
-      attrs: { type: "button" },
-      text: "好的",
-      on: { click: () => closeWith(true) },
-    }) as HTMLButtonElement;
-    const body = h("div", {
-      style: {
-        flex: "1 1 auto",
-        minHeight: "0",
-        overflowY: "auto",
-        padding: "14px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: "8px",
-      },
-      children: [
-        h("div", {
-          style: { fontSize: "13px", lineHeight: "1.55", color: "var(--fg-1)" },
-          text: TELEMETRY_DISCLOSURE.summary,
-        }),
-        h("div", {
-          style: { fontSize: "12px", lineHeight: "1.55", color: "var(--fg-3)" },
-          children: [
-            document.createTextNode(`会发送到 ${TELEMETRY_DISCLOSURE.host}，可在 设置 → 隐私与统计 随时关闭。`),
-            h("a", {
-              attrs: { href: PRIVACY_POLICY_URL, target: "_blank", rel: "noopener noreferrer" },
-              style: { color: "var(--accent)", textDecoration: "underline", marginLeft: "4px" },
-              text: "了解详情",
-              on: {
-                click: (e: MouseEvent) => {
-                  const openExternal = (window as { utools?: { shellOpenExternal?: (url: string) => void } }).utools?.shellOpenExternal;
-                  if (typeof openExternal === "function") {
-                    e.preventDefault();
-                    openExternal(PRIVACY_POLICY_URL);
-                  }
-                },
-              },
-            }),
-          ],
-        }),
-      ],
-    });
-    const card = h("div", {
-      className: "pk-modal-card",
-      attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": titleId },
-      style: { maxWidth: "400px" },
-      on: { click: (e: MouseEvent) => e.stopPropagation() },
-      children: [
-        h("div", {
-          className: "pk-modal-head",
-          style: { flexShrink: "0" },
-          children: [h("h2", { className: "pk-modal-title", attrs: { id: titleId }, text: "帮我们改进鹅的监控" })],
-        }),
-        body,
-        h("div", {
-          style: {
-            flexShrink: "0",
-            display: "flex",
-            justifyContent: "flex-end",
-            alignItems: "center",
-            gap: "8px",
-            padding: "0 16px 14px",
-          },
-          children: [declineBtn, acceptBtn],
-        }),
-      ],
-    });
-    const backdrop = h("div", {
-      className: "pk-modal-backdrop",
-      attrs: { hidden: "" },
-      on: { click: () => closeWith(false) },
-      children: [card],
-    });
-    return { backdrop, declineBtn, acceptBtn };
   }
 
   private buildHeader(): HTMLElement {
@@ -1231,7 +1239,7 @@ class ProcKillApp {
         display: "inline-flex", alignItems: "center", gap: "6px", padding: "0 8px",
         border: "1px solid transparent", borderRadius: "7px", background: "transparent", cursor: "pointer",
       },
-      on: { click: () => this.tryKill(this.selApp, true) },
+      on: { click: () => this.tryKill(this.selApp) },
       children: [this.closeHintKbd, this.closeHintText],
     }) as HTMLButtonElement;
     this.searchInput = h("input", {
@@ -1666,7 +1674,12 @@ class ProcKillApp {
     }
     const v = this.visible;
     if (!(s.loading && v.length === 0)) {
-      const restored = reconcileSelectionKey(s.selectedKey, v, this.selectionFallbackIndex);
+      if (this.locatedKey && !v.some(row => processSelectionKey(row) === this.locatedKey)) {
+        this.locatedKey = null;
+      }
+      const restored = this.locatedKey === undefined
+        ? reconcileSelectionKey(s.selectedKey, v, this.selectionFallbackIndex)
+        : this.locatedKey;
       s.selectedKey = restored;
       if (restored) this.rememberSelectionIndex();
     }
@@ -1678,20 +1691,12 @@ class ProcKillApp {
   }
 
   private updateCloseHint(sel: AppRow | null): void {
-    const level = getProcessKillLevel(sel);
-    const isForbidden = level === "forbidden";
-    const isSystem = !!sel && level === "system";
-    const isMac = this.bridge.runtimePlatform === "mac";
-    this.closeHint.disabled = !sel || !!this.killingId || isForbidden;
-    const keyText = isSystem ? (isMac ? "⌘↩" : "Ctrl+Enter") : (isMac ? "↩" : "Enter");
-    const labelText = isSystem ? "结束系统进程" : "关闭应用";
-    setText(this.closeHintKbd, keyText);
+    const reason = sel && this.closeReason(sel);
+    this.closeHint.disabled = !sel || !!this.killingId || !!reason;
+    const labelText = reason ? "不可关闭" : "关闭应用";
+    this.closeHintKbd.style.display = reason || this.locatedKey !== undefined ? "none" : "inline-grid";
     if (this.closeHintText.textContent !== labelText) this.closeHintText.textContent = labelText;
-    const tip = isForbidden
-      ? "受保护的系统关键进程，禁止结束"
-      : sel
-        ? (isSystem ? `结束系统进程「${sel.name}」` : `关闭应用「${sel.name}」`)
-        : "结束当前选中应用";
+    const tip = reason || (sel ? `关闭应用「${sel.name}」` : "结束当前选中应用");
     this.closeHint.title = tip;
     this.closeHint.setAttribute("aria-label", tip);
     this.closeHint.style.opacity = this.closeHint.disabled ? "0.45" : "1";
@@ -1834,6 +1839,8 @@ class ProcKillApp {
       }
       this.updateRow(ref, a, q, showPorts, selected === a, metrics, layoutKey);
 
+      // 离场残影留在原位播放，不参与排序。
+      while (isLeavingRow(cursor)) cursor = cursor!.nextSibling;
       if (ref.wrap === cursor) {
         if (frag) {
           this.scroll.insertBefore(frag, cursor);
@@ -1876,7 +1883,7 @@ class ProcKillApp {
   private showEmpty(msg: string): void {
     this.skeletonEl.style.display = "none";
     this.scroll.removeAttribute("aria-busy");
-    this.emptyEl.textContent = msg;
+    setText(this.emptyEl, msg);
     this.emptyEl.style.display = "";
   }
 
@@ -1978,7 +1985,7 @@ class ProcKillApp {
       on: { click: (e) => { e.stopPropagation(); this.selectById(id, false); this.toggleExpand(this.findById(id)); } },
     });
 
-    const iconHolder = h("span", { style: { display: "inline-flex" } });
+    const iconHolder = h("span", { className: "pk-row-icon", style: { display: "inline-flex" } });
     const nameLine = h("div", { className: "t-sm pk-row-name", style: { color: "var(--fg-1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: "0" } });
     const portsLine = h("span", { className: "pk-row-ports", style: { whiteSpace: "nowrap", flex: "none" } });
     const pathLine = h("span", { className: "pk-row-pid", style: { font: "400 12px/16px var(--font-mono)", color: "var(--fg-3)", whiteSpace: "nowrap", flex: "none" } });
@@ -2064,6 +2071,8 @@ class ProcKillApp {
     return this.visible.find((a) => a.id === id) || null;
   }
   private selectById(id: string, focusList = true): void {
+    this.locating = undefined;
+    this.locatedKey = undefined;
     this.safeCaretNav = false;
     const index = this.visible.findIndex((a) => a.id === id);
     const app = index >= 0 ? this.visible[index] : null;

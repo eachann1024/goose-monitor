@@ -202,6 +202,144 @@ input::placeholder { color: var(--fg-3); opacity: 1; }
 .pk-app-group[data-sel] .pk-helper-row {
   background: transparent !important;
 }
+.pk-app-group,
+.pk-empty {
+  position: relative;
+}
+.pk-empty { border-radius: 10px; }
+#pk-kill-notice {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 60;
+  max-width: min(420px, calc(100% - 24px));
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-pop);
+  color: var(--fg-1);
+  font: var(--t-sm);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+#pk-kill-notice[data-state="error"] {
+  color: var(--danger-fg);
+  border-color: var(--danger-border);
+}
+/* 关闭动效（kill-fx.ts）：只在被关闭的那一行里播放。 */
+.pk-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.pk-row-icon { position: relative; }
+.pk-app-group[data-kill] { isolation: isolate; }
+.pk-app-group[data-kill="leave"] { pointer-events: none; }
+.pk-kill-fill {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  background: var(--danger-bg);
+  transform: translateX(-100%);
+  pointer-events: none;
+}
+.pk-kill-fill::before,
+.pk-kill-fill::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+/* 前缘亮边 */
+.pk-kill-fill::after {
+  right: 0;
+  width: 72px;
+  background: linear-gradient(90deg, transparent, var(--danger-bg) 60%, var(--danger-border));
+}
+/* 等待期间持续掠过的流光 */
+.pk-kill-fill::before {
+  left: 0;
+  width: 34%;
+  background: linear-gradient(90deg, transparent, var(--danger-bg), transparent);
+  transform: translateX(-100%);
+}
+.pk-kill-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--danger-fg);
+  font: 400 12px/16px var(--font-sans);
+  white-space: nowrap;
+}
+.pk-app-group[data-kill="leave"] .pk-kill-tag { color: var(--fg-2); }
+.pk-kill-shards,
+.pk-kill-shards > span {
+  position: absolute;
+  pointer-events: none;
+}
+.pk-kill-shards > span { overflow: hidden; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .pk-kill-tag { animation: pkKillTag 200ms cubic-bezier(.2,.8,.3,1); }
+  .pk-app-group[data-kill="pending"] .pk-kill-fill::before { animation: pkKillSheen 1.1s ease-in-out infinite; }
+  .pk-app-group[data-kill="pending"] .pk-row-icon > .pk-app-icon { animation: pkKillGrip 900ms ease-in-out infinite alternate; }
+  .pk-app-group[data-kill="pending"] .pk-row-icon::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border: 1.5px solid transparent;
+    border-top-color: var(--danger-fg);
+    border-right-color: var(--danger-border);
+    border-radius: 50%;
+    animation: pkKillSpin 700ms linear infinite;
+  }
+  .pk-app-group[data-kill="fail"] .pk-process-row { animation: pkKillShake 420ms cubic-bezier(.36,.07,.19,.97); }
+  .pk-app-group[data-kill="leave"] .pk-row-name { position: relative; }
+  .pk-app-group[data-kill="leave"] .pk-row-name::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: currentColor;
+    transform-origin: left;
+    animation: pkKillStrike 180ms ease-out both;
+  }
+  /* 遮罩从左向右抹去整行，和图标碎块同向 */
+  .pk-app-group[data-kill="leave"] .pk-process-row {
+    -webkit-mask: linear-gradient(90deg, transparent 33.3%, #000 45%) 68% 0 / 300% 100% no-repeat;
+    mask: linear-gradient(90deg, transparent 33.3%, #000 45%) 68% 0 / 300% 100% no-repeat;
+    animation: pkKillDissolve 320ms cubic-bezier(.4,0,.6,1) 250ms both;
+  }
+  .pk-app-group[data-kill="leave"] > :not(.pk-process-row):not(.pk-kill-shards) {
+    animation: pkKillFadeOut 240ms ease-in 360ms forwards;
+  }
+}
+@keyframes pkKillTag { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pkKillSheen { to { transform: translateX(300%); } }
+@keyframes pkKillGrip { from { transform: scale(.88); } to { transform: scale(.74); } }
+@keyframes pkKillSpin { to { transform: rotate(360deg); } }
+@keyframes pkKillStrike { from { transform: scaleX(0); } }
+@keyframes pkKillFadeOut { to { opacity: 0; } }
+@keyframes pkKillDissolve {
+  from { -webkit-mask-position: 68% 0; mask-position: 68% 0; }
+  to { -webkit-mask-position: 0% 0; mask-position: 0% 0; }
+}
+@keyframes pkKillShake {
+  0%, 100% { transform: translateX(0); }
+  15% { transform: translateX(-7px); }
+  32% { transform: translateX(6px); }
+  50% { transform: translateX(-4px); }
+  68% { transform: translateX(3px); }
+  84% { transform: translateX(-1px); }
+}
 .pk-helper-row {
   cursor: pointer;
 }
@@ -841,3 +979,17 @@ input::placeholder { color: var(--fg-3); opacity: 1; }
     transition-duration: 0.01ms !important;
   }
 }
+
+#pk-kill-notice button {
+  display: block;
+  margin-top: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-2);
+  border-radius: 5px;
+  background: var(--bg-elev);
+  color: var(--fg-1);
+  font: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+#pk-kill-notice button:hover { background: var(--bg-helper-row); }

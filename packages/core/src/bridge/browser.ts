@@ -2,9 +2,9 @@
    kill 是"假关闭"（记入 killed 集合，后续快照不再包含），用于无原生后端时
    完整验证 UI / 键盘流 / 排序 / 搜索 / 不闪烁。 */
 import type {
-  PlatformBridge, AppRow, CategoryId, KillOptions, KillResult, Capability, GuiSnapshot, NetworkSnapshot, GpuCapability, GpuSnapshot, RuntimePlatform,
+  PlatformBridge, AppRow, CategoryId, KillResult, Capability, GuiSnapshot, NetworkSnapshot, GpuCapability, GpuSnapshot, RuntimePlatform,
 } from "../types";
-import { getProcessKillLevel } from "../shared";
+import { isCriticalProcess } from "../shared";
 import { tickSnapshot, mockGuiPids, mockNetworkSnapshot, mockGpuSnapshot } from "./mock-data";
 
 export class BrowserBridge implements PlatformBridge {
@@ -45,13 +45,9 @@ export class BrowserBridge implements PlatformBridge {
     return tickSnapshot(category === "gui" || category === "net" || category === "gpu" ? "all" : category, this.killed).list;
   }
 
-  async killProcess(row: AppRow, options?: KillOptions): Promise<KillResult> {
-    const level = getProcessKillLevel(row);
-    if (level === "forbidden") {
+  async killProcess(row: AppRow): Promise<KillResult> {
+    if (row.closeBlocked || isCriticalProcess(row)) {
       return { ok: false, killed: [], error: "受保护的系统关键进程，禁止结束" };
-    }
-    if (level === "system" && !options?.allowSystem) {
-      return { ok: false, killed: [], error: "系统进程需用组合键结束" };
     }
     this.killed.add(row.id);
     return { ok: true, killed: row.allPids || [row.pid] };

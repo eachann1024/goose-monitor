@@ -3,6 +3,7 @@
    读回一行，省掉每 2 秒重开 PowerShell 和重新编译 C# 的开销；闲置一分钟自动退出。
    一行请求：`编号<TAB>命令<TAB>参数`；一行应答：`编号<TAB>1或0<TAB>结果`。
    命令：procs（进程表）、windows（有可见窗口的 PID）、icons（exe 图标，参数是 base64 的 JSON 路径数组）。
+   closeSelected 仅接受内部生成的 base64 JSON 快照，逐 PID 返回托管状态或错误。
    procs 的结果：采样时刻，后面每个进程一段（段之间 0x1E，段内字段之间 0x1F），
    字段依次是 pid、父 pid、启动时间、内存字节、累计 CPU 时间（100 纳秒）、进程名、exe 路径、命令行。 */
 const { spawn } = require("node:child_process");
@@ -98,6 +99,51 @@ while ($true) {
         [void]$text.Append($recordSep).Append($fields -join $fieldSep)
       }
       $body = $text.ToString()
+    } elseif ($parts[1] -eq 'closeSelected') {
+      $request = ConvertFrom-Json ($utf8.GetString([Convert]::FromBase64String($parts[2])))
+      $services = @(Get-WmiObject -Class Win32_Service -Filter 'ProcessId > 0')
+      $results = foreach ($target in $request.targets) {
+        $number = [int]$target.pid
+        $proc = $null
+        try {
+          if ($number -le 4 -or $number -eq $PID) { throw 'Protected PID' }
+          $proc = [Diagnostics.Process]::GetProcessById($number)
+          # Keep a handle open while checking the WMI creation time and acting.
+          $null = $proc.Handle
+          $live = Get-WmiObject -Class Win32_Process -Filter ("ProcessId = " + $number)
+          if ($proc.HasExited -or !$live -or $live.CreationDate -ne $target.startedAt -or
+              !$live.ExecutablePath -or $live.ExecutablePath -ne $target.exe) { throw 'PID changed or path unavailable' }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          if ($live.GetOwnerSid().Sid -ne $identity.User.Value) { throw 'Process owner mismatch' }
+          $owned = @($services | Where-Object { $_.ProcessId -eq $number })
+          if ($owned.Count) {
+            $service = $owned[0]
+            $binary = ([string]$service.PathName).Trim().Trim('"')
+            if ($request.systemOwned -or $owned.Count -ne 1 -or $service.ServiceType -ne 'Own Process' -or
+                $service.StartName -ne $identity.Name -or !$service.AcceptStop -or $request.force -or
+                $service.State -ne 'Running' -or $binary -ne $target.exe -or
+                $service.Name -notmatch '^[a-z0-9_.-]+$' -or
+                ($service.Name + ' ' + $service.DisplayName) -match $request.protectedPattern) {
+              throw 'Shared, protected or unverified service'
+            }
+            $controller = Get-Service -Name $service.Name
+            if ($controller.DependentServices.Count -or $proc.HasExited) { throw 'Dependent services or PID changed' }
+            # SCM normal stop only. No forced dependent stops or startup/recovery changes.
+            $code = $service.StopService().ReturnValue
+            if ($code -ne 0) { throw ("Service stop failed: " + $code) }
+            @{ pid=$number; managed=$true }
+          } else {
+            if ($proc.SessionId -eq 0) { throw 'Unverified background service' }
+            if ($request.force) { $proc.Kill() } else { $null = $proc.CloseMainWindow() }
+            @{ pid=$number; managed=$false }
+          }
+        } catch {
+          @{ pid=$number; error=$_.Exception.Message }
+        } finally {
+          if ($proc) { $proc.Dispose() }
+        }
+      }
+      $body = ConvertTo-Json -InputObject @($results) -Compress
     } elseif ($parts[1] -eq 'windows') {
       if (-not $windowsReady) {
         $loaded = $false
@@ -240,7 +286,7 @@ function parseProcs(body) {
   for (let i = 1; i < records.length; i++) {
     const f = records[i].split("\x1f");
     const pid = Number(f[0]);
-    if (!Number.isInteger(pid) || f.length < 8) continue;
+    if (!Number.isInteger(pid) || f.length !== 8) throw Error("Windows 进程采样不完整");
     list.push({
       pid, ppid: Number(f[1]) || 0, startedAt: f[2] || "",
       memMb: (Number(f[3]) || 0) / 1024 / 1024, cpuTime: Number(f[4]) || 0,

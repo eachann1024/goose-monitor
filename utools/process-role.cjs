@@ -108,15 +108,14 @@ function macProcessFields(comm, commandLine) {
 function inheritBundleExecutable(proc, byPid) {
   const title = `${proc.name || ""} ${proc.exe || ""} ${proc.commandLine || ""}`;
   if (!isRewrittenHelperTitle(title)) return proc;
-  if (looksLikeExecutablePath(proc.exe) && proc.exe.includes(".app/") && !isRewrittenHelperTitle(proc.exe)) {
-    return proc;
-  }
+  // 外部程序的参数可能提到 Helper，不能据此改写其真实身份。
+  if (looksLikeExecutablePath(proc.exe) && !isRewrittenHelperTitle(proc.exe)) return proc;
   let parentPid = proc.ppid;
   const seen = new Set();
   while (parentPid > 1 && !seen.has(parentPid)) {
     seen.add(parentPid);
     const parent = byPid.get(parentPid);
-    if (!parent) break;
+    if (!parent || parent.uid !== proc.uid) break;
     if (looksLikeExecutablePath(parent.exe) && parent.exe.includes(".app/")) {
       proc.exe = parent.exe;
       proc.name = baseName(parent.exe) || parent.name;
@@ -140,7 +139,7 @@ function findExecutableTreeRootPid(proc, byPid) {
   while (parentPid > 1 && !seen.has(parentPid)) {
     seen.add(parentPid);
     const parent = byPid.get(parentPid);
-    if (!parent || parent.exe !== proc.exe) break;
+    if (!parent || parent.uid !== proc.uid || parent.exe !== proc.exe) break;
     root = parent;
     parentPid = parent.ppid;
   }

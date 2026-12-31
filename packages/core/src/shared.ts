@@ -254,9 +254,7 @@ export function isProtectedProcessName(name: string | undefined | null): boolean
   return PROTECTED_PROCESS_NAMES.has(base);
 }
 
-export type ProcessKillLevel = "normal" | "system" | "forbidden";
-
-/** 第 1 级（绝对禁止）：PID <= 1 或系统关键进程名（含子进程）。 */
+/** 绝对禁止结束：PID <= 1 或系统关键进程名（含子进程）。其余系统应用与普通应用一致。 */
 export function isCriticalProcess(
   row: Pick<AppRow, "pid" | "name" | "allPids" | "helpers"> | null | undefined,
 ): boolean {
@@ -268,33 +266,10 @@ export function isCriticalProcess(
   return false;
 }
 
-/** 第 2 级（系统进程）：属于系统/后台进程但不属于绝对禁止名单，需组合键结束。 */
-export function isSystemProcess(
-  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
-): boolean {
-  if (!row || isCriticalProcess(row)) return false;
-  return Boolean(row.sys || row.systemOwned);
-}
-
-export function getProcessKillLevel(
-  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
-): ProcessKillLevel {
-  if (!row) return "normal";
-  if (isCriticalProcess(row)) return "forbidden";
-  if (row.sys || row.systemOwned) return "system";
-  return "normal";
-}
-
-export function isProtectedProcess(
-  row: Pick<AppRow, "pid" | "name" | "sys" | "systemOwned" | "allPids" | "helpers"> | null | undefined,
-): boolean {
-  return getProcessKillLevel(row) !== "normal";
-}
-
 export type EnterTarget = "list" | "search" | "interactive";
-/** Enter（含宿主转发的 Return）仅在列表触发结束确认；搜索框与交互控件绝不触发结束。 */
+/** Enter（含宿主转发的 Return）在列表和进程搜索框关闭选中项，其他控件保留原生行为。 */
 export function shouldTriggerKill(key: string, target: EnterTarget): boolean {
-  return normalizeListKey(key) === "Enter" && target === "list";
+  return normalizeListKey(key) === "Enter" && (target === "list" || target === "search");
 }
 
 /** 宿主子输入框会转给插件的列表键：回车与上下。打字时光标键仍留给输入框。 */
@@ -314,7 +289,7 @@ export function resolveKillTarget<T>(selected: T | null | undefined, visible: re
   return selected ?? visible[0] ?? null;
 }
 
-/** 列表回车：仅列表页、且焦点不在交互控件时触发结束确认。 */
+/** 列表回车：仅列表页、且焦点不在交互控件时触发结束。 */
 export function hostEnterShouldKill(
   key: string,
   page: "list" | "settings",
@@ -507,6 +482,13 @@ export function rowMatchesQuery(
     return false;
   }
   return fuzzyMatch(searchHaystack(row, visibility), q);
+}
+
+/** 在已命中的行上去掉子进程字段和汇总端口，判断搜索目标是否只是明细。 */
+export function matchesOnlyHelper(row: AppRow, query: string, visibility: SearchVisibility): boolean {
+  if (!query.trim() || !row.helpers.length) return false;
+  const main = row.helpers.find(helper => helper.pid === row.pid);
+  return !rowMatchesQuery({ ...row, helpers: [], ports: main?.ports }, query, visibility);
 }
 
 /** 越小越相关。隐藏的 PID / 端口不参与打分。 */

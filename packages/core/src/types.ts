@@ -45,8 +45,12 @@ export interface AppRow {
   iconKey?: string;
   /** 真实图标 data URL（运行时由后端提供，可选）。 */
   iconUrl?: string;
-  /** 合并组下所有 PID，kill 时需要。 */
+  /** 统计范围内的所有 PID。 */
   allPids?: number[];
+  /** 统计包含外部子程序时，限定原有关闭范围。 */
+  closePids?: number[];
+  /** 当前快照已明确无法关闭的原因。 */
+  closeBlocked?: string;
   /** 组合并后正在监听的 TCP 端口（去重升序）。 */
   ports?: number[];
 }
@@ -60,16 +64,18 @@ export interface Category {
   key: string; // ⌘<key>
 }
 
+export type RestartSource = {
+  pid: number;
+  parent: { pid: number; name: string; id?: string; snapshotToken?: string };
+} | { pid: number; service: string };
+
 export interface KillResult {
+  /** ok 表示原快照已退出。新实例只用于提示。 */
+  restarts?: RestartSource[];
   ok: boolean;
   /** 被结束的 PID 列表。 */
   killed: number[];
   error?: string;
-}
-
-export interface KillOptions {
-  /** 是否允许结束系统/后台进程（需用户通过组合键或确认按钮显式触发）。 */
-  allowSystem?: boolean;
 }
 
 export type CapabilityStatus = "supported" | "unsupported" | "unavailable";
@@ -141,7 +147,7 @@ export interface PlatformBridge {
   /** 同步取上一次采集的结果，用来在新数据到达前先画出列表；没有则返回 null。 */
   getCachedProcesses?(category: CategoryId): AppRow[] | null;
   /** 结束一个进程组（含其所有子进程）。 */
-  killProcess(row: AppRow, options?: KillOptions): Promise<KillResult>;
+  killProcess(row: AppRow): Promise<KillResult>;
   /** 持久化界面偏好。 */
   getPref(key: string): string | null;
   setPref(key: string, value: string): void;

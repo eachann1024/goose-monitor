@@ -133,7 +133,7 @@ async function rawProcsUnix() {
   // 分两次采：comm 作 exe/name，args 作 commandLine（搜端口 / 认 -jar）。
   if (IS_MAC) {
     const [commOut, argsOut] = await Promise.all([
-      shAsync("ps", ["-axwwo", "pid=,ppid=,pcpu=,rss=,lstart=,comm="], 32 * 1024 * 1024),
+      shAsync("ps", ["-axwwo", "pid=,ppid=,pcpu=,rss=,uid=,tty=,lstart=,comm="], 32 * 1024 * 1024),
       shAsync("ps", ["-axwwo", "pid=,args="], 32 * 1024 * 1024),
     ]);
     const argsByPid = new Map();
@@ -143,12 +143,12 @@ async function rawProcsUnix() {
     }
     const list = [];
     for (const line of commOut.split("\n")) {
-      const m = line.match(/^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.*)$/);
+      const m = line.match(/^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.*)$/);
       if (!m) continue;
-      const fields = macProcessFields((m[6] || "").trim(), argsByPid.get(+m[1]) || "");
+      const fields = macProcessFields((m[8] || "").trim(), argsByPid.get(+m[1]) || "");
       list.push({
         pid: +m[1], ppid: +m[2], cpu: parseFloat(m[3]) || 0,
-        memMb: (+m[4]) / 1024, startedAt: m[5],
+        memMb: (+m[4]) / 1024, uid: +m[5], tty: m[6], startedAt: m[7],
         exe: fields.exe, name: fields.name, commandLine: fields.commandLine,
       });
     }
@@ -156,17 +156,17 @@ async function rawProcsUnix() {
     return list;
   }
   // Linux：comm 在前（无空格短名），args 在后（含路径的完整命令行）
-  const out = await shAsync("ps", ["-axwwo", "pid=,ppid=,pcpu=,rss=,lstart=,comm=,args="], 32 * 1024 * 1024);
+  const out = await shAsync("ps", ["-axwwo", "pid=,ppid=,pcpu=,rss=,uid=,lstart=,comm=,args="], 32 * 1024 * 1024);
   const list = [];
   for (const line of out.split("\n")) {
-    const m = line.match(/^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(\S+)\s+(.*)$/);
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(\S+)\s+(.*)$/);
     if (!m) continue;
-    const name = m[6].trim();           // comm，稳定短名
-    const commandLine = (m[7] || "").trim();
+    const name = m[7].trim();           // comm，稳定短名
+    const commandLine = (m[8] || "").trim();
     const exe = linuxExecutableFromCommand(name, commandLine);
     list.push({
       pid: +m[1], ppid: +m[2], cpu: parseFloat(m[3]) || 0,
-      memMb: (+m[4]) / 1024, startedAt: m[5], exe, name,
+      memMb: (+m[4]) / 1024, uid: +m[5], startedAt: m[6], exe, name,
       commandLine,
     });
   }
@@ -176,8 +176,8 @@ async function rawProcsUnix() {
 // 累计 CPU 时间；占用率由相邻两次采样的累计时间之差算出，不再查又慢又容易超时的性能计数器表。
 const winCpu = createCpuTracker(os.cpus().length);
 let winWarmInFlight = null;
-async function rawProcsWin() {
-  if (winWarmInFlight) return winWarmInFlight;
+async function rawProcsWin(fresh = false) {
+  if (!fresh && winWarmInFlight) return winWarmInFlight;
   const { now, list } = parseProcs(await winWorker().request("procs"));
   return winCpu(now, list);
 }
@@ -189,9 +189,9 @@ function warmProcsWin() {
   })();
   winWarmInFlight.catch(() => {}).finally(() => { winWarmInFlight = null; });
 }
-async function rawProcs() {
+async function rawProcs(fresh = false) {
   try {
-    return IS_WIN ? await rawProcsWin() : await rawProcsUnix();
+    return IS_WIN ? await rawProcsWin(fresh) : await rawProcsUnix();
   } catch (e) {
     console.error("[ProcKill] rawProcs failed", e);
     throw e;
@@ -202,18 +202,33 @@ async function rawProcs() {
 function merge(raw) {
   const groups = new Map();
   const byPid = new Map(raw.map((p) => [p.pid, p]));
-  for (const p of raw) {
+  const external = new Map();
+  const bundleKey = (bundle, uid) => "app:" + bundle + "#" + uid;
+  for (const p of byPid.values()) {
     const ab = appBundle(p.exe);
     // gui：分组键命中 app bundle 即视为界面进程候选（与后端 collect_raw 一致，
     // 系统目录下 .app 的最终排除交由 listByCategory 的 isGui 把关）；否则按 exe 路径判定。
     let key, identity, display, bundle, graphical;
     if (ab) {
       identity = "app:" + ab.bundle;
-      key = identity;
+      key = bundleKey(ab.bundle, p.uid);
       display = ab.name;
       bundle = ab.bundle;
       graphical = true;
     } else if (p.exe) {
+      // 只接受同一次采样中同用户、无控制终端、直接由包内进程启动的外部程序。
+      const parent = IS_MAC && byPid.get(p.ppid);
+      const owner = parent && appBundle(parent.exe);
+      if (owner && parent.pid > 1 && p.pid > 1 && p.uid > 0 && p.uid === parent.uid &&
+          p.tty === "??" && parent.tty === "??" && p.exe.startsWith("/") &&
+          parent.exe.startsWith("/") && parent.exe.includes(".app/Contents/") &&
+          Date.parse(parent.startedAt) <= Date.parse(p.startedAt) &&
+          !/^(?:login|sh|bash|zsh|fish|dash|ksh|tcsh|csh|tmux|screen)$/.test(path.basename(p.exe))) {
+        const ownerKey = bundleKey(owner.bundle, p.uid);
+        if (!external.has(ownerKey)) external.set(ownerKey, []);
+        external.get(ownerKey).push(p);
+        continue;
+      }
       // 非 bundle 程序只归并同一 exe 的同一棵进程树，避免把两个独立的
       // node/python 实例或同目录的不同程序一起结束。
       const rootPid = findExecutableTreeRootPid(p, byPid);
@@ -243,25 +258,31 @@ function merge(raw) {
   for (const g of groups.values()) {
     if (!g.members.length) continue;
     g.members.sort((a, b) => b.memMb - a.memMb);
-    const main = g.members[0];
-    const totalCpu = g.members.reduce((a, m) => a + m.cpu, 0);
-    const totalMem = g.members.reduce((a, m) => a + m.memMb, 0);
-    const allPids = g.members.map((m) => m.pid);
-    const helpers = g.members.length > 1
-      ? g.members.map((m, i) => ({
-          name: m.name, role: inferRole(m.name, m.commandLine, i === 0),
+    const extra = external.get(g.key) || [];
+    const closePids = g.members.map(m => m.pid);
+    const owned = new Set(closePids);
+    const main = g.members.find(m => !owned.has(m.ppid)) || g.members[0];
+    const closeBlocked = closeBlockReason(byPid, g.members, isCriticalProcessName);
+    const members = g.members.concat(extra);
+    const totalCpu = members.reduce((a, m) => a + m.cpu, 0);
+    const totalMem = members.reduce((a, m) => a + m.memMb, 0);
+    const allPids = members.map((m) => m.pid);
+    const helpers = members.length > 1
+      ? members.map((m) => ({
+          name: m.name, role: owned.has(m.pid) ? inferRole(m.name, m.commandLine, m === main) : "子进程·仅统计",
           cpu: Math.round(m.cpu * 10) / 10, mem: m.memMb, pid: m.pid,
         }))
       : [];
-    const snapshotToken = simpleHash(g.members
-      .map((p) => `${p.pid}:${p.startedAt || "unknown"}`)
+    const snapshotToken = simpleHash(members
+      .map((p) => JSON.stringify([p.pid, p.startedAt, p.exe, p.name, p.uid, owned.has(p.pid)]))
       .sort()
       .join(","));
     rows.push({
       id: "g" + simpleHash(g.key), identity: g.identity, name: g.display,
-      snapshotToken,
+      snapshotToken, closeBlocked,
+      ...(extra.length ? { closePids } : {}),
       monogram: monogramFor(g.display),
-      procs: g.members.length,
+      procs: members.length,
       cpu: Math.round(totalCpu * 10) / 10, mem: totalMem,
       pid: main.pid, path: g.bundle || main.exe,
       ...(IS_MAC && !g.bundle.startsWith("/") && main.startedAt
@@ -505,191 +526,11 @@ function isCriticalProcessName(name) {
   return CRITICAL_PROCESS_NAMES.has(base);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isPidAliveUnix(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!(e && e.code === "EPERM");
-  }
-}
-
-async function isPidAliveWin(pid) {
-  try {
-    const out = await shAsync("tasklist", ["/FI", `PID eq ${pid}`, "/NH", "/FO", "CSV"]);
-    return out.includes(`"${pid}"`);
-  } catch {
-    return false;
-  }
-}
-
-async function waitPidsExit(pids, timeoutMs, checkAlive) {
-  const deadline = Date.now() + timeoutMs;
-  let alive = [...pids];
-  while (alive.length && Date.now() < deadline) {
-    await sleep(150);
-    const next = [];
-    for (const p of alive) {
-      if (await checkAlive(p)) next.push(p);
-    }
-    alive = next;
-  }
-  return alive;
-}
-
-// 递归收集 pid 的所有后代（Unix；用本次 killProcess 已拿到的 raw 建父子表，不再 execSync）。
-function descendantsUnix(rootPids, raw) {
-  const childMap = new Map();
-  for (const p of raw) {
-    if (!childMap.has(p.ppid)) childMap.set(p.ppid, []);
-    childMap.get(p.ppid).push(p.pid);
-  }
-  const result = new Set();
-  const stack = [...rootPids];
-  while (stack.length) {
-    const p = stack.pop();
-    if (result.has(p)) continue;
-    result.add(p);
-    for (const c of childMap.get(p) || []) if (!result.has(c)) stack.push(c);
-  }
-  return [...result];
-}
-
-async function killProcess(id, snapshotToken, pids, options) {
-  if (typeof id !== "string" || !id || typeof snapshotToken !== "string" || !snapshotToken || !Array.isArray(pids)) {
-    return { ok: false, killed: [], error: "无效的进程参数" };
-  }
-  const expected = new Set(pids.filter((p) => Number.isInteger(p) && p > 1));
-  if (!expected.size) {
-    return { ok: false, killed: [], error: "无效的 PID 列表" };
-  }
-
-  const SELF = process.pid;
-  const raw = await rawProcs();
-  const current = merge(raw).find((row) => row.id === id && row.snapshotToken === snapshotToken);
-
-  // 保护 uTools/Codex 宿主链：结束任一祖先都可能连带关闭当前插件。
-  const byPid = new Map(raw.map((p) => [p.pid, p]));
-  const protectedPids = new Set([SELF, 0, 1]);
-  let ancestor = byPid.get(SELF)?.ppid;
-  while (ancestor && !protectedPids.has(ancestor)) {
-    protectedPids.add(ancestor);
-    ancestor = byPid.get(ancestor)?.ppid;
-  }
-
-  const allowSystem = Boolean(options && options.allowSystem === true);
-  // 第 1 级关键进程无论如何拒绝；第 2 级系统进程仅在调用方明确允许时放行。
-  if (current) {
-    const hasCriticalMember =
-      current.pid <= 1 ||
-      isCriticalProcessName(current.name) ||
-      current.allPids.some((p) => {
-        if (p <= 1) return true;
-        const proc = byPid.get(p);
-        return !!(proc && (isCriticalProcessName(proc.name) || isCriticalProcessName(proc.exe)));
-      });
-    if (hasCriticalMember) {
-      return { ok: false, killed: [], error: "受保护的系统关键进程，禁止结束" };
-    }
-    const isSystemGroup = Boolean(current.sys) || Boolean(current.systemOwned);
-    if (isSystemGroup && !allowSystem) {
-      return { ok: false, killed: [], error: "系统进程需用组合键结束" };
-    }
-  }
-
-  // 只接受仍属于同一分组、且用户确认时就存在的 PID。PID 已复用到别组会被拒绝。
-  let targets = current
-    ? current.allPids.filter((p) => expected.has(p) && !protectedPids.has(p))
-    : [];
-  if (!targets.length) {
-    return { ok: false, killed: [], error: "目标已变化、已退出或属于受保护进程，请刷新后重试" };
-  }
-
-  const killed = [];
-  const errors = [];
-  const GRACE_MS = 3000;
-
-  if (IS_WIN) {
-    // taskkill /T 会递归处理子进程，因此只提交组内没有目标祖先的根，避免重复终止被误报失败。
-    const targetSet = new Set(targets);
-    const roots = targets.filter((pid) => {
-      let parent = byPid.get(pid)?.ppid;
-      const seen = new Set();
-      while (parent && !seen.has(parent)) {
-        if (targetSet.has(parent)) return false;
-        seen.add(parent);
-        parent = byPid.get(parent)?.ppid;
-      }
-      return true;
-    });
-    const gracefulPids = [];
-    for (const p of roots) {
-      if (!Number.isInteger(p) || p <= 1) continue;
-      try {
-        // 先尝试不带 /F 的优雅关闭
-        await execFileAsync("taskkill", ["/T", "/PID", String(p)], { windowsHide: true });
-        gracefulPids.push(p);
-      } catch {
-        gracefulPids.push(p);
-      }
-    }
-    const stillAlive = await waitPidsExit(gracefulPids, GRACE_MS, isPidAliveWin);
-    for (const p of gracefulPids) {
-      if (!stillAlive.includes(p)) killed.push(p);
-    }
-    for (const p of stillAlive) {
-      try {
-        await execFileAsync("taskkill", ["/T", "/F", "/PID", String(p)], { windowsHide: true });
-        killed.push(p);
-      } catch (e) {
-        if (!(await isPidAliveWin(p))) killed.push(p);
-        else errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
-      }
-    }
-  } else {
-    // 先递归展开整棵树，过滤掉受保护 PID 与关键进程，先发 SIGTERM，等待 3 秒仍在再升级 SIGKILL。
-    const all = descendantsUnix(targets, raw).filter((p) => {
-      if (p === SELF || p <= 1 || protectedPids.has(p)) return false;
-      const proc = byPid.get(p);
-      if (proc && (isCriticalProcessName(proc.name) || isCriticalProcessName(proc.exe))) return false;
-      return true;
-    });
-    // 先杀子后杀父，减少重新派生
-    all.sort((a, b) => b - a);
-    const pending = [];
-    for (const p of all) {
-      try {
-        process.kill(p, "SIGTERM");
-        pending.push(p);
-      } catch (e) {
-        // ESRCH（已退出）也算目标不在
-        if (e && e.code === "ESRCH") killed.push(p);
-        else errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
-      }
-    }
-    const stillAlive = await waitPidsExit(pending, GRACE_MS, (p) => Promise.resolve(isPidAliveUnix(p)));
-    for (const p of pending) {
-      if (!stillAlive.includes(p)) killed.push(p);
-    }
-    for (const p of stillAlive) {
-      try {
-        process.kill(p, "SIGKILL");
-        killed.push(p);
-      } catch (e) {
-        if (e && e.code === "ESRCH") killed.push(p);
-        else errors.push(`PID ${p}: ${String((e && e.message) || e)}`);
-      }
-    }
-  }
-
-  if (errors.length) return { ok: false, killed, error: errors.join("；") };
-  if (!killed.length) return { ok: false, killed, error: "没有进程被结束（目标可能已变化）" };
-  return { ok: true, killed };
-}
+const { createProcessControl, closeBlockReason } = require("./process-control.cjs");
+const killProcess = createProcessControl({
+  read: rawProcs, merge, critical: isCriticalProcessName,
+  run: shAsync, worker: winWorker,
+});
 
 window.gooseMonitor = {
   invalidateIcon: (key, url) => iconProvider.invalidate(key, url),
@@ -705,7 +546,7 @@ window.gooseMonitor = {
   getGpuSnapshot,
   listProcesses: (category) => Promise.resolve(listByCategory(category)),
   getCachedProcesses,
-  killProcess: (id, snapshotToken, pids, options) => killProcess(id, snapshotToken, pids, options),
+  killProcess: (id, snapshotToken, pids) => killProcess(id, snapshotToken, pids),
 };
 
 /* ============================================================
@@ -790,6 +631,7 @@ window.gooseMonitor = {
   // 关键：setSubInput 必须在 onPluginEnter 回调内调用、且每次进入都重新设置——
   // uTools 的机制是"进入插件后主输入框才变子输入框"，在 IIFE 顶层提前注册不可靠，
   // 会导致子输入框不显示（参考 goose-note preload.cjs 的实现）。第三参 true=聚焦。
+  let subInputGeneration = 0;
   function installSubInput() {
     if (typeof utools.setSubInput !== "function") return;
     try {
@@ -804,8 +646,10 @@ window.gooseMonitor = {
       // 官方 API 只有 onChange；若宿主另有回车回调则转给前端，不抢输入焦点。
       if (typeof utools.onSubInputEnter === "function") {
         try {
-          utools.onSubInputEnter(() => {
-            window.__prockillHostKey?.("Enter");
+          // 兼容累加监听器的宿主，只接收最近一次进入安装的回调。
+          const generation = ++subInputGeneration;
+          utools.onSubInputEnter((...args) => {
+            if (generation === subInputGeneration) window.__prockillHostKey?.("Enter", ...args);
           });
         } catch (e) { /* 宿主未实现则忽略 */ }
       }

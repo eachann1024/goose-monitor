@@ -1,12 +1,11 @@
 /*
- * Anonymous telemetry (shared copy across goose-* uTools plugins; keep identical).
+ * Anonymous telemetry for goose-monitor.
  *
  * Privacy contract:
- *  - OFF by default. Nothing is queued, stored or sent until the user explicitly agrees
- *    (consent = "granted") in the first-run notice or in settings;
+ *  - Enabled by default in uTools. A saved opt-out always takes precedence.
  *  - state lives ONLY in this device's localStorage (never utools.dbStorage / utools.db,
  *    which sync across devices);
- *  - identity = random 32-hex id created on consent; deleted when the user turns it off,
+ *  - identity = random 32-hex id created when enabled; deleted when the user turns it off,
  *    regenerated on re-enable; never linked to the feedback token or uTools user/nickname;
  *  - only two events exist: "app.open" (counts active users, no props) and "error"
  *    (error class name + module token); any other event name is dropped here;
@@ -20,9 +19,10 @@
 
 export type TelemetryValue = string | number | boolean
 export type TelemetryProps = Record<string, TelemetryValue>
-export type TelemetryConsent = "unset" | "granted" | "denied"
+export type TelemetryConsent = "default" | "unset" | "granted" | "denied"
 
 export interface TelemetryOptions {
+  defaultEnabled?: boolean
   project: "notes" | "2fa" | "mark" | "monitor"
   version: string
   theme?: () => string
@@ -48,14 +48,14 @@ const FLUSH_MS = 60_000
 const MAX_QUEUE = 200
 const ERROR_REPEAT = 5
 
-/** Text for the first-run notice, settings page and store description. Keep UI copy in sync. */
+/** Text for the settings page and store description. Keep UI copy in sync. */
 export const TELEMETRY_DISCLOSURE = {
   host: "feedback-api.cooool.top",
   endpoint: ENDPOINT,
   summary: "帮我们统计使用人数和报错，不含任何账号和内容",
   purpose: "统计有多少人在用、哪里出错，用来优先修复问题",
   fields: [
-    "随机匿名编号（同意时在本机生成，关闭即删除，不与账号或昵称关联）",
+    "随机匿名编号（开启时在本机生成，关闭即删除，不与账号或昵称关联）",
     "插件版本、uTools 主版本、系统类型与主版本、CPU 架构、界面语言、主题",
     "打开了插件（只记一次「打开」，不记你做了什么）",
     "出错时的错误类型和所在模块名（不含错误内容）",
@@ -82,12 +82,17 @@ function randomId() {
 }
 
 function load() {
-  // v1 was on-by-default without consent: drop it, everyone starts from "unset".
+  // Keep explicit choices separate from the plugin default.
   try { store()?.removeItem(LEGACY_KEY) } catch { /* ignore */ }
   try {
-    const raw = store()?.getItem(KEY)
+    const storage = store()
+    if (!storage) return
+    const raw = storage.getItem(KEY)
     const data = raw ? JSON.parse(raw) : null
-    if (data && typeof data === "object") {
+    if (opts?.defaultEnabled && (!raw || data?.consent === "default" || data?.consent === "unset")) {
+      const did = typeof data?.did === "string" && /^[0-9a-f]{32}$/.test(data.did) ? data.did : randomId()
+      state = { consent: "default", did }
+    } else if (data && typeof data === "object") {
       const consent: TelemetryConsent = data.consent === "granted" || data.consent === "denied" ? data.consent : "unset"
       const did = typeof data.did === "string" && /^[0-9a-f]{32}$/.test(data.did) ? data.did : null
       state = consent === "granted" ? { consent, did: did || randomId() } : { consent, did: null }
@@ -104,7 +109,7 @@ function save() {
 }
 
 function enabled() {
-  return state.consent === "granted" && !!state.did
+  return (state.consent === "granted" || state.consent === "default") && !!state.did
 }
 
 function syncTimer() {
@@ -230,11 +235,6 @@ export function isTelemetryEnabled() {
 
 export function getTelemetryConsent(): TelemetryConsent {
   return state.consent
-}
-
-/** True until the user has answered the first-run notice (agree or decline). */
-export function needsTelemetryConsent() {
-  return state.consent === "unset"
 }
 
 /** Agree (true) or decline/turn off (false). Turning off deletes the id and drops the queue. */

@@ -1,7 +1,7 @@
 /* uTools bridge：调 preload.js 暴露的 window.gooseMonitor.*（Node child_process 实现）。
    合并在 preload 侧完成。偏好用 utools.dbStorage 持久化。 */
 import type {
-  PlatformBridge, AppRow, CategoryId, KillOptions, KillResult, Capability, GuiSnapshot, NetworkSnapshot, GpuCapability, GpuSnapshot,
+  PlatformBridge, AppRow, CategoryId, KillResult, Capability, GuiSnapshot, NetworkSnapshot, GpuCapability, GpuSnapshot,
 } from "../types";
 
 export class UtoolsBridge implements PlatformBridge {
@@ -24,14 +24,9 @@ export class UtoolsBridge implements PlatformBridge {
     return window.gooseMonitor!.getCachedProcesses?.(category) ?? null;
   }
 
-  async killProcess(row: AppRow, options?: KillOptions): Promise<KillResult> {
-    const pids = row.allPids && row.allPids.length ? row.allPids : [row.pid];
-    return (await window.gooseMonitor!.killProcess(
-      row.id,
-      row.snapshotToken,
-      pids,
-      options?.allowSystem ? { allowSystem: true } : undefined,
-    )) as KillResult;
+  async killProcess(row: AppRow): Promise<KillResult> {
+    const pids = row.closePids ?? row.allPids ?? [row.pid];
+    return (await window.gooseMonitor!.killProcess(row.id, row.snapshotToken, pids)) as KillResult;
   }
 
   getPref(key: string): string | null {

@@ -68,6 +68,7 @@ copyFileSync(resolve(utoolsDir, "network-provider.cjs"), resolve(out, "network-p
 copyFileSync(resolve(utoolsDir, "gpu-provider.cjs"), resolve(out, "gpu-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "port-provider.cjs"), resolve(out, "port-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "win-worker.cjs"), resolve(out, "win-worker.cjs"));
+copyFileSync(resolve(utoolsDir, "process-control.cjs"), resolve(out, "process-control.cjs"));
 copyFileSync(resolve(utoolsDir, "icon-provider.cjs"), resolve(out, "icon-provider.cjs"));
 copyFileSync(resolve(utoolsDir, "plugin.json"), resolve(out, "plugin.json"));
 
